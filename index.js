@@ -1240,6 +1240,11 @@ ipcMain.handle('ensure-worker', async (event, version, urlTemplate) => {
     const local = path.join(bundled, String(version));
     if (hasWorker(local)) return { path: workerFileUrl(local), source: 'local', version };
 
+    // ktx2 워커: 건물 파사드 텍스처(ktx2)는 워커가 푼다. 공식 배포 워커에는 아직 그 디코더가 없어
+    // 건물이 흰 덩어리로 나온다 → 앱에 넣어 둔 최신 빌드(worker/ktx2)를 버전별 워커보다 먼저 쓴다.
+    const ktx2 = path.join(bundled, 'ktx2');
+    if (hasWorker(ktx2)) return { path: workerFileUrl(ktx2), source: 'ktx2', version };
+
     const cached = workerCacheDir(version);
     if (hasWorker(cached)) return { path: workerFileUrl(cached), source: 'cache', version };
 
