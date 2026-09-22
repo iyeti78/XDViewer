@@ -733,7 +733,9 @@ async function fetchBaseWithRetry(url, attempts = 3) {
     let lastErr = null;
     for (let i = 0; i < attempts; i++) {
         try {
-            const r = await fetch(url, { headers: { 'User-Agent': 'XDViewer' }, signal: AbortSignal.timeout(15000) });
+            // Electron(Chromium) 스택으로 받는다. Node fetch는 중간 인증서가 빠진 서버(egiscloud 계열)에서
+            // 곧바로 실패하지만 Chromium은 AIA로 받아와 통과한다(실측).
+            const r = await net.fetch(url, { headers: { 'User-Agent': 'XDViewer' }, signal: AbortSignal.timeout(15000) });
             const buf = Buffer.from(await r.arrayBuffer());
             if (!r.ok && r.status >= 500) throw new Error(`HTTP ${r.status}`);
             const entry = { ok: r.ok, status: r.status, contentType: r.headers.get('content-type'), buf };
@@ -852,24 +854,36 @@ function ensureLocalFileServer() {
                 return finish(remember(out));
             }
 
-            // 기본 VWorld 지형 프록시: /__xdbase__/<원 서버 경로>?<쿼리> → https://xdworld.vworld.kr/... 를 받아 그대로(또는 배율 적용) 응답
-            // 실측: requestLayerNode?Layer=dem&Level=&IDX=&IDY= 응답은 gzip 없는 65×65 float32 LE(16,900B). 배율은 값에 직접 곱한다.
+            // 배경 지형 프록시: /__xdbase__/<원 서버 경로>?<쿼리> → 선택한 지형 서버에서 받아 그대로(또는 배율 적용) 응답
+            // 응답 형식 두 가지(실측):
+            //   VWorld dem(encoding true)  — gzip 없는 65×65 float32 LE(16,900B), `raw = a·(높이−70)`로 인코딩
+            //   basemap dem(encoding false) — gzip(65×65 float32 LE), 값이 곧 높이
             if (urlPath.startsWith('/__xdbase__/')) {
                 const rest = req.url.substring('/__xdbase__'.length);   // 쿼리 포함 원 경로
-                const target = 'https://xdworld.vworld.kr' + rest;
+                const target = baseTerrain.url + rest;
                 // 프록시가 실패 지점이 되면 엔진이 그 타일을 높이 0으로 그려 사각형 구멍이 생긴다(실측) → 3회 재시도 + 성공 응답 캐시
                 fetchBaseWithRetry(target).then(async (r) => {
                     let buf = r.buf;
-                    const qm = /Layer=dem\b.*?Level=(\d+).*?IDX=(\d+).*?IDY=(\d+).*?APIKey=([^&]+)/.exec(rest);
-                    if (r.ok && qm && buf.length === DEM_N * DEM_N * 4) {
+                    const qm = /Layer=[^&]+&Level=(\d+)&IDX=(\d+)&IDY=(\d+)/.exec(rest);
+                    if (r.ok && qm && baseDemScale !== 1) {
                         const L = Number(qm[1]), idx = Number(qm[2]), idy = Number(qm[3]);
-                        const g = new Float32Array(buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength));
-                        if (baseDemScale !== 1) {
-                            const a = baseDemFactor(idx), s = baseDemScale, off = 70 * a * (s - 1);
+                        const gz = buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+                        let raw = buf;
+                        try { if (gz) raw = zlib.gunzipSync(buf); } catch (e) { raw = buf; }
+                        if (raw.length === DEM_N * DEM_N * 4) {
+                            const g = new Float32Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
                             const out = new Float32Array(g.length);
-                            for (let i = 0; i < g.length; i++) out[i] = s * g[i] + off;
+                            const s = baseDemScale;
+                            if (baseTerrain.encoding) {
+                                // 인코딩된 값은 배율을 그대로 곱하면 안 된다: raw' = s·raw + 70a(s−1)
+                                const a = baseDemFactor(idx), off = 70 * a * (s - 1);
+                                for (let i = 0; i < g.length; i++) out[i] = s * g[i] + off;
+                            } else {
+                                for (let i = 0; i < g.length; i++) out[i] = s * g[i];
+                            }
                             buf = Buffer.from(out.buffer);
-                            if (process.env.XDREQ_DEBUG) console.log(`[srv] base dem ${L}/${idx}/${idy} a=${a} x${s}`);
+                            if (gz) buf = zlib.gzipSync(buf);
+                            if (process.env.XDREQ_DEBUG) console.log(`[srv] base dem ${L}/${idx}/${idy} x${s}${baseTerrain.encoding ? ' (인코딩)' : ''}`);
                         }
                     }
                     if (process.env.XDREQ_DEBUG) console.log(`[srv] base ${r.status} ${rest.slice(0, 140)} | ${r.contentType} | ${buf.length}B | ${buf.slice(0, 8).toString('hex')}`);
@@ -1370,6 +1384,13 @@ ipcMain.handle('update-dem-color', (event, id, opts) => {
 // 기본 VWorld 지형 배율 (프록시 응답에 곱함). 렌더러가 XDEPlanetRefresh로 다시 받는다
 let baseDemScale = 1;
 ipcMain.handle('set-base-dem-scale', (event, scale) => { baseDemScale = Number(scale) || 1; return baseDemScale; });
+
+// 배경 지형 서버(렌더러가 초기화 전에 알려준다). 기본은 basemap 5m DEM.
+let baseTerrain = { url: 'https://basemap.egiscloud.com', encoding: false };
+ipcMain.on('set-base-terrain', (event, cfg) => {
+    if (cfg && typeof cfg.url === 'string') baseTerrain = { url: cfg.url, encoding: !!cfg.encoding };
+    event.returnValue = baseTerrain;
+});
 
 // 지형 소스의 높이 배율. 캐시(합성 타일 포함)는 원본 기준이라 응답 시점에 곱하므로 비우기만 한다
 ipcMain.handle('set-dem-scale', (event, id, scale) => {

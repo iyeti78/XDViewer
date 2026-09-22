@@ -145,6 +145,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   unregisterImageSource: (id) => ipcRenderer.invoke('unregister-image-source', id),
   setDemScale: (id, scale) => ipcRenderer.invoke('set-dem-scale', id, scale),
   setBaseDemScale: (scale) => ipcRenderer.invoke('set-base-dem-scale', scale),
+  setBaseTerrain: (cfg) => ipcRenderer.sendSync('set-base-terrain', cfg),
   updateDemColor: (id, opts) => ipcRenderer.invoke('update-dem-color', id, opts),
   setDemUpsample: (levels) => ipcRenderer.invoke('set-dem-upsample', levels),
   clearTileCaches: () => ipcRenderer.invoke('clear-tile-caches'),

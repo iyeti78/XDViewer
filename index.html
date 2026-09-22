@@ -217,6 +217,26 @@
                         </select>
                     </div>
                     <div class="settings-section">
+                        <div class="settings-label">배경 지형</div>
+                        <!-- 엔진 초기화 때 정해지므로 바꾸면 앱을 다시 불러온다 -->
+                        <select id="baseTerrainSelect" class="settings-select" title="배경으로 깔리는 기본 지형(DEM). 바꾸면 앱이 다시 로딩됩니다"></select>
+                        <!-- 지형 표현 조절: 메시 업샘플 · 타일 LOD 비율 · 수직 과장 -->
+                        <label class="settings-checkbox-label" style="margin-top:10px; gap:6px;" title="DEM 최대 레벨 위 3레벨을 3차 보간으로 촘촘히 만들어 삼각형 면이 안 보이게. 끄면 원 해상도 격자 그대로(비교용)">
+                            <input type="checkbox" id="demSmoothToggle" checked>
+                            <span>DEM 메시 부드럽게 (3차 보간 업샘플)</span>
+                        </label>
+                        <div style="display:flex; align-items:center; gap:6px; margin-top:10px;" title="타일 LOD 비율(엔진 setTerrLODRatio). 올리면 같은 거리에서 한두 레벨 더 상세한 타일을 가져와 메시·영상이 촘촘해짐. 타일 요청 수가 늘어 느려질 수 있음">
+                            <span class="settings-label" style="margin:0; min-width:48px;">타일 비율</span>
+                            <input type="range" id="tileRatioSlider" min="1" max="4" step="0.5" value="1" style="flex:1;">
+                            <span id="tileRatioText" style="color:#cccccc; font-size:11px; min-width:34px; text-align:right;">1.0×</span>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:6px; margin-top:10px;" title="지형 높이를 몇 배로 과장할지(배경 지형과 드롭한 DEM 모두). 해저 골짜기나 산의 계곡이 잘 보이게">
+                            <span class="settings-label" style="margin:0; min-width:48px;">지형 배율</span>
+                            <input type="range" id="demRateSlider" min="1" max="10" step="0.5" value="1" style="flex:1;">
+                            <span id="demRateText" style="color:#cccccc; font-size:11px; min-width:34px; text-align:right;">1.0×</span>
+                        </div>
+                    </div>
+                    <div class="settings-section">
                         <div class="settings-label">우주 배경</div>
                         <!-- 엔진 별상자(큐브맵). 텍스처는 앱 폴더 assets/StarBox/를 로컬 서버로 준다 -->
                         <label style="display:flex; align-items:center; gap:6px; cursor:pointer; font-size:12px; color:#ccc;">
@@ -387,23 +407,6 @@
                                 <input type="range" id="terrainColorOpacity" min="0" max="1" step="0.1" value="1" style="flex:1;">
                                 <span id="terrainColorOpacityText" class="unit" style="min-width:22px;text-align:right;">1.0</span>
                             </div>
-                        </div>
-                        <!-- DEM 배율(수직 과장): 드롭한 DEM 타일의 높이값에 서버가 배율을 곱해 응답. 기본 VWorld 지형은 엔진 제약으로 불가 -->
-                        <!-- DEM 메시 업샘플(3차 보간): 최대 레벨 위 3레벨을 부드럽게. 전/후 비교용 체크박스 -->
-                        <label class="settings-checkbox-label" style="margin-top:10px; gap:6px;" title="DEM 최대 레벨 위 3레벨을 3차 보간으로 촘촘히 만들어 삼각형 면이 안 보이게. 끄면 원 해상도 격자 그대로(비교용)">
-                            <input type="checkbox" id="demSmoothToggle" checked>
-                            <span>DEM 메시 부드럽게 (3차 보간 업샘플)</span>
-                        </label>
-                        <!-- 타일 LOD 비율: Module.getMap().setTerrLODRatio. 올리면 같은 거리에서 더 상세한 레벨의 지형·영상 타일을 요청(타일 수 증가) -->
-                        <div style="display:flex; align-items:center; gap:6px; margin-top:10px;" title="타일 LOD 비율(엔진 setTerrLODRatio). 올리면 같은 거리에서 한두 레벨 더 상세한 타일을 가져와 메시·영상이 촘촘해짐. 타일 요청 수가 늘어 느려질 수 있음">
-                            <span class="settings-label" style="margin:0; min-width:48px;">타일 비율</span>
-                            <input type="range" id="tileRatioSlider" min="1" max="4" step="0.5" value="1" style="flex:1;">
-                            <span id="tileRatioText" style="color:#cccccc; font-size:11px; min-width:34px; text-align:right;">1.0×</span>
-                        </div>
-                        <div style="display:flex; align-items:center; gap:6px; margin-top:10px;" title="지형 높이를 몇 배로 과장할지(기본 VWorld 지형과 드롭한 DEM 모두). 해저 골짜기나 산의 계곡이 잘 보이게">
-                            <span class="settings-label" style="margin:0; min-width:48px;">지형 배율</span>
-                            <input type="range" id="demRateSlider" min="1" max="10" step="0.5" value="1" style="flex:1;">
-                            <span id="demRateText" style="color:#cccccc; font-size:11px; min-width:34px; text-align:right;">1.0×</span>
                         </div>
                     </div>
                     <div class="settings-section">
@@ -1885,6 +1888,22 @@
 
             // 엔진 버전 선택 (공식 배포 목록을 기다렸다가 구성)
             (async () => {
+                // 배경 지형 선택 (엔진 초기화 때 정해지므로 바꾸면 다시 로딩)
+                const baseSel = document.getElementById('baseTerrainSelect');
+                if (baseSel) {
+                    BASE_TERRAINS.forEach(t => {
+                        const o = document.createElement('option');
+                        o.value = t.id; o.textContent = t.label;
+                        baseSel.appendChild(o);
+                    });
+                    baseSel.value = BASE_TERRAIN.id;
+                    baseSel.addEventListener('change', () => {
+                        if (baseSel.value === BASE_TERRAIN.id) return;
+                        try { localStorage.setItem('xdv.baseTerrain', baseSel.value); } catch (e) { /* 저장소 없음 */ }
+                        location.reload();
+                    });
+                }
+
                 // 우주 배경(별상자) 체크박스
                 const starbox = document.getElementById('starboxToggle');
                 if (starbox) {
@@ -4464,6 +4483,24 @@
         let XD_WORKER_PATH = './worker/XDWorldWorker.js';   // 엔진 로드 직전에 확정
         let XD_WORKER_INFO = { source: 'bundled', version: XD_ENGINE_VERSION };
 
+        // ---- 배경 지형(기본 DEM) ----
+        // 엔진은 `{url}/{servername}/requestLayerNode?Layer={name}&Level&IDX&IDY&APIKey=…`로 요청한다(실측).
+        // 로컬 프록시(/__xdbase__)를 거치므로 실제 대상 서버는 메인에 따로 알려 준다.
+        //  - basemap 5m DEM: 한국 5m, 레벨 0~13, gzip float32(값이 곧 높이)
+        //  - ETOPO_2022   : 전세계·수심 포함, 레벨 0~7
+        //  - VWorld dem   : 레벨 0~14, 인코딩된 값(raw = a·(높이−70))
+        const BASE_TERRAINS = [
+            { id: 'basemap5m', label: 'basemap 5m DEM (한국, 0~13)', url: 'https://basemap.egiscloud.com', name: 'dem_korea_2019_2020_5m', servername: 'XDServer', encoding: false },
+            { id: 'etopo2022', label: 'ETOPO_2022 (전세계·수심, 0~7)', url: 'https://basemap.egiscloud.com', name: 'ETOPO_2022', servername: 'XDServer', encoding: false },
+            { id: 'vworld', label: 'VWorld 기본 DEM', url: 'https://xdworld.vworld.kr', name: 'dem', servername: 'XDServer3d', encoding: true }
+        ];
+        const BASE_TERRAIN = (() => {
+            let id = 'basemap5m';
+            try { const v = localStorage.getItem('xdv.baseTerrain'); if (v && BASE_TERRAINS.some(t => t.id === v)) id = v; } catch (e) { /* 저장소 없음 */ }
+            return BASE_TERRAINS.find(t => t.id === id);
+        })();
+        try { window.electronAPI.setBaseTerrain({ url: BASE_TERRAIN.url, encoding: BASE_TERRAIN.encoding }); } catch (e) { console.warn('배경 지형 설정 실패:', e.message); }
+
         // ---- 별상자(우주 배경) ----
         // 엔진은 `SetResourceServerAddr`로 준 주소 뒤에 `StarBox/tycho2t3_80_{px,nx,py,ny,pz,nz}.jpg`를 붙여 큐브맵을 받는다.
         // 텍스처는 앱 폴더 assets/StarBox/에 두고 로컬 서버 `/__xdres__/`로 준다.
@@ -4500,11 +4537,12 @@
                     container: document.getElementById("map"), // 지도 컨테이너 설정
                     terrain: {
                         dem: {
-                            // 기본 지형은 로컬 서버 프록시(/__xdbase__)를 거쳐 받는다: 기본 DEM에도 배율(수직 과장)을 곱하기 위해
-                            url: (() => { try { const p = window.electronAPI.getLocalServerPort(); return p ? `http://127.0.0.1:${p}/__xdbase__` : "https://xdworld.vworld.kr"; } catch (e) { return "https://xdworld.vworld.kr"; } })(),
-                            name: "dem",
-                            servername: "XDServer3d",
-                            encoding: true
+                            // 배경 지형은 로컬 서버 프록시(/__xdbase__)를 거쳐 받는다: 배경 DEM에도 배율(수직 과장)을 곱하기 위해.
+                            // 어느 서버로 대리 요청할지는 위에서 메인에 알려 뒀다(baseTerrainApply).
+                            url: (() => { try { const p = window.electronAPI.getLocalServerPort(); return p ? `http://127.0.0.1:${p}/__xdbase__` : BASE_TERRAIN.url; } catch (e) { return BASE_TERRAIN.url; } })(),
+                            name: BASE_TERRAIN.name,
+                            servername: BASE_TERRAIN.servername,
+                            encoding: BASE_TERRAIN.encoding
                         },
                         image: {
                             url: "https://xdworld.vworld.kr",
