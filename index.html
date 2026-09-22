@@ -2044,17 +2044,34 @@
             const simpleModeToggle = document.getElementById('simpleModeToggle');
             const simpleModeText = document.getElementById('simpleModeText');
 
+            // 건물 타일 레이어: basemap의 파사드 아틀라스(bldg_atlas_v2)가 VWorld facility_build보다 빠르다.
+            // REAL3D_PACK(29) + ktx2 텍스처로 받아야 하며, 서버가 xnd를 gzip으로 보내므로
+            // 엔진이 그 해제를 지원하는 버전이어야 건물이 나온다.
+            const BUILDING_LAYER = {
+                url: 'https://basemap.egiscloud.com', servername: 'XDServer', name: 'bldg_atlas_v2',
+                type: 29, minLevel: 0, maxLevel: 15, textureExt: 'ktx2', tileRatio: 2.0, maxDistance: 4000.0, lodTextureRatio: 2.0
+            };
+
             function addBuildingLayer() {
                 if (buildingLayer) return;
                 buildingLayer = Module.getTileLayerList().createXDServerLayer({
-                    url: "https://xdworld.vworld.kr",
-                    servername: "XDServer3d",
-                    name: "facility_build",
-                    type: 9,
-                    minLevel: 0,
-                    maxLevel: 15
+                    url: BUILDING_LAYER.url,
+                    servername: BUILDING_LAYER.servername,
+                    name: BUILDING_LAYER.name,
+                    type: BUILDING_LAYER.type,
+                    minLevel: BUILDING_LAYER.minLevel,
+                    maxLevel: BUILDING_LAYER.maxLevel,
+                    selectable: true,
+                    userLayer: false,
+                    textureExt: BUILDING_LAYER.textureExt,
+                    tileRatio: BUILDING_LAYER.tileRatio
                 });
-                Module.setVisibleRange("facility_build", 3.0, 100000.0);
+                // 시야 컷오프(안 보이는 건물)와 텍스처 선명도(흐린 건물)는 다른 축이다 — 샌드박스 실측값을 그대로 쓴다.
+                //  setMaxDistance      : 이 거리 밖 건물은 그리지 않는다
+                //  setReal3dLodTextureRatio : 파사드 텍스처 레벨을 한 단계 선명하게(2.0 = 1단계). 트래픽·메모리는 늘어난다
+                try { buildingLayer.setMaxDistance(BUILDING_LAYER.maxDistance); } catch (e) { /* 구버전 엔진 */ }
+                try { buildingLayer.setReal3dLodTextureRatio(BUILDING_LAYER.lodTextureRatio); } catch (e) { /* 구버전 엔진 */ }
+                Module.setVisibleRange(BUILDING_LAYER.name, 3.0, 100000.0);
 
                 // 현재 설정값 적용
                 if (simpleModeToggle.checked) {
@@ -2069,7 +2086,7 @@
             function removeBuildingLayer() {
                 if (!buildingLayer) return;
                 Module.getMap().setSimpleMode(false);
-                Module.getTileLayerList().delLayerAtName("facility_build");
+                Module.getTileLayerList().delLayerAtName(BUILDING_LAYER.name);
                 buildingLayer = null;
             }
 
