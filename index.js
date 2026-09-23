@@ -776,6 +776,7 @@ function sendFile(res, file) {
 
 // 엔진 파일을 CDN에서 받아 userData에 캐시하고 경로를 돌려준다(같은 출처로 주기 위해).
 const ENGINE_CDN = 'https://cdn.xdworld.kr';
+const OSM_TILE_BASE = 'https://map.xdcloud.kr/mbtiles/styles';
 const engineInflight = new Map();
 async function engineFile(version, name) {
     const dir = path.join(app.getPath('userData'), 'engines', version);
@@ -817,6 +818,32 @@ function ensureLocalFileServer() {
     return new Promise((resolve) => {
         localFileServer = http.createServer((req, res) => {
             const urlPath = decodeURIComponent(req.url.split('?')[0]);
+
+            // OSM 래스터 스타일 중계: /__xdosm__/<스타일>/<z>/<x>/<y>.png
+            // 타일 서버(map.xdcloud.kr)가 **Origin 헤더가 붙은 요청에 403**을 돌려준다(실측: Origin 없이는 200).
+            // 브라우저의 crossOrigin 이미지 로딩은 항상 Origin을 붙이므로 화면에 안 붙는다 → 메인이 대신 받아 같은 출처로 준다.
+            if (urlPath.startsWith('/__xdosm__/')) {
+                const om = urlPath.match(/^.__xdosm__.([A-Za-z0-9_-]+).(\d+).(\d+).(\d+)\.png$/);
+                if (!om) {
+                    res.writeHead(404);
+                    return res.end('Bad osm path');
+                }
+                const target = `${OSM_TILE_BASE}/${om[1]}/256/${om[2]}/${om[3]}/${om[4]}.png`;
+                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
+                    const buf = Buffer.from(await r.arrayBuffer());
+                    res.writeHead(r.ok ? 200 : r.status, {
+                        'Access-Control-Allow-Origin': '*',
+                        'Cache-Control': 'public, max-age=86400',
+                        'Content-Type': 'image/png'
+                    });
+                    res.end(buf);
+                }).catch((e) => {
+                    if (process.env.XDREQ_DEBUG) console.log(`[srv] osm ${om[1]}/${om[2]}/${om[3]}/${om[4]}: ${e.message}`);
+                    res.writeHead(502);
+                    res.end(e.message);
+                });
+                return;
+            }
 
             // 엔진: /__xdengine__/<버전>/<파일> → CDN에서 받아 캐시하고 같은 출처로 준다.
             // 페이지가 http라 CDN의 wasm을 직접 받으면 net::ERR_FAILED로 막힌다(실측).

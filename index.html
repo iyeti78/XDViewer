@@ -258,7 +258,9 @@
                             <option value="7">ArcMap (지형)</option>
                             <option value="8">ArcMap (벡터 하이브리드)</option>
                             <option value="9">ArcMap (위성)</option>
-                            <option value="10">OpenStreetMap</option>
+                            <option value="10">OpenStreetMap (래스터)</option>
+                            <option value="12">OSM 스타일 (Bright)</option>
+                            <option value="13">OSM 스타일 (EGIS 3D)</option>
                             <option value="11">초기화</option>
                         </select>
                     </div>
@@ -1837,6 +1839,33 @@
             const basemapSelect = document.getElementById('basemapSelect');
             const basemapQuality = document.getElementById('basemapQuality');
 
+            // OSM 벡터타일을 서버에서 래스터로 구운 스타일(tileserver-gl, 목록 /mbtiles/styles.json).
+            // **로컬 서버(/__xdosm__)를 거친다** — 타일 서버가 Origin 붙은 요청에 403을 주기 때문(실측).
+            const OSM_STYLES = { 12: 'osm-basic', 13: 'egis-3d' };
+            let currentWmts = null;
+
+            /** WMTS provider 옵션 (EPSG:3857 래스터 타일) */
+            function wmtsOption(url, maxZ) {
+                if (!maxZ) maxZ = 18;
+                const res = [], ids = [];
+                for (let z = 0; z <= maxZ; z++) { res.push(156543.03392804158 / Math.pow(2, z)); ids.push(z); }
+                return {
+                    url: url,
+                    // tileExtent는 표시 범위가 아니라 타일 격자 범위다. 좁히면 인덱스가 깨진다.
+                    tileExtent: { min: new Module.JSVector2D(-20037508.34, -20037508.34), max: new Module.JSVector2D(20037508.34, 20037508.34) },
+                    projection: 'EPSG:3857', tileSize: 256, resolutions: res, matrixIds: ids,
+                    serviceLevel: { min: 0, max: maxZ }
+                };
+            }
+
+            function clearWmtsBasemap() {
+                if (!currentWmts) return;
+                try { currentWmts.clear(); } catch (e) { /* 무시 */ }
+                currentWmts = null;
+                try { Module.getTerrain().setImageServerEnable(true); } catch (e) { /* 구버전 엔진 */ }
+                try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ }
+            }
+
             function applyBasemap(type) {
                 const t = parseInt(type);
                 // 기존 베이스맵 제거
@@ -1844,6 +1873,23 @@
                     currentBasemap.clear();
                     currentBasemap = null;
                 }
+                clearWmtsBasemap();
+
+                // OSM 래스터 스타일: WMTS가 지구본을 덮으므로 기본 위성 영상은 끈다
+                if (OSM_STYLES[t]) {
+                    try {
+                        const port = window.electronAPI.getLocalServerPort();
+                        currentWmts = Module.WMTS();
+                        currentWmts.provider = wmtsOption(`http://127.0.0.1:${port}/__xdosm__/${OSM_STYLES[t]}/{z}/{x}/{y}.png`, 18);
+                        currentWmts.quality = 'middle';
+                        currentWmts.zeroLevel = 3;
+                        currentWmts.refresh();
+                        try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
+                        Module.XDEPlanetRefresh();
+                    } catch (e) { console.error('OSM 스타일 적용 실패:', e.message); }
+                    return;
+                }
+
                 if (t === 0) return;
                 if (t === 11) { basemapSelect.value = '0'; return; }
 
