@@ -213,8 +213,8 @@
                         <div class="settings-label">엔진 버전 <span id="engineVersionNow" style="color:#858585;"></span></div>
                         <!-- cdn.xdworld.kr/<버전>/XDWorldEM.js. 바꾸면 앱을 다시 불러온다(엔진 교체는 리로드가 필수) -->
                         <select id="engineVersionSelect" class="settings-select" title="XDWorld 공식 배포 버전(github.com/EgisCorp/XDWorld). 엔진과 워커를 같은 버전으로 씁니다. 변경하면 앱이 다시 로딩됩니다">
-                            <option value="latest">최신</option>
-                            <option value="local">앱 동봉 빌드</option>
+                            <option value="local">앱 동봉 빌드 (권장)</option>
+                            <option value="latest">최신 (공개 배포)</option>
                         </select>
                     </div>
                     <div class="settings-section">
@@ -1889,6 +1889,9 @@
                         }
                         window.clearPoi();
                         window.poi_map();
+                        // 압출 건물은 오버레이가 만든다 — 라벨을 (다시) 켠 뒤 현재 건물 모드를 한 번 더 적용한다.
+                        const bsel = document.getElementById('buildingMode');
+                        if (bsel && bsel.value === 'extrude') setTimeout(() => { try { window.setBuildingVisible(true); } catch (e) { /* 무시 */ } }, 1200);
                     } else {
                         window.clearPoi();
                     }
@@ -1918,13 +1921,15 @@
                     if (!window.VectorBasemap) { console.error('벡터 배경지도 스크립트를 불러오지 못했습니다'); return; }
                     const vsel = document.getElementById('vectorStyleSelect');
                     const vrow = document.getElementById('vectorStyleRow');
+                    // **위성 영상을 먼저 끈다.** 켜진 채 `Module.WMTS()`를 만들면 엔진이
+                    // `memory access out of bounds`로 트랩하고 화면이 검게 남는다(실측).
+                    try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
                     window.VectorBasemap.enable(vsel && vsel.value ? vsel.value : undefined).then((tpl) => {
                         currentWmts = Module.WMTS();
                         currentWmts.provider = wmtsOption(tpl, 19);   // z19/20은 가상 오버줌
                         currentWmts.quality = 'middle';
                         currentWmts.zeroLevel = 3;
                         currentWmts.refresh();
-                        try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
                         Module.XDEPlanetRefresh();
                         if (vrow) vrow.style.display = 'flex';
                         const lcb = document.getElementById('vectorLabels');
@@ -1940,13 +1945,14 @@
                 // OSM 래스터 스타일: WMTS가 지구본을 덮으므로 기본 위성 영상은 끈다
                 if (OSM_STYLES[t]) {
                     try {
+                        // 벡터와 같은 이유로 위성을 먼저 끈다(엔진 트랩 방지)
+                        try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
                         const port = window.electronAPI.getLocalServerPort();
                         currentWmts = Module.WMTS();
                         currentWmts.provider = wmtsOption(`http://127.0.0.1:${port}/__xdosm__/${OSM_STYLES[t]}/{z}/{x}/{y}.png`, 18);
                         currentWmts.quality = 'middle';
                         currentWmts.zeroLevel = 3;
                         currentWmts.refresh();
-                        try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
                         Module.XDEPlanetRefresh();
                     } catch (e) { console.error('OSM 스타일 적용 실패:', e.message); }
                     return;
@@ -2100,7 +2106,24 @@
             window.addEventListener('keydown', (e) => {
                 if (e.key === 'F5' && !e.ctrlKey && !e.altKey) { e.preventDefault(); location.reload(); }
             });
-            window.XDV = Object.assign(window.XDV || {}, { refresh: refreshPlanet });
+            window.XDV = Object.assign(window.XDV || {}, {
+                refresh: refreshPlanet,
+                /**
+                 * 압출 건물 음영 조절 (앱 동봉 엔진에만 있는 API)
+                 * @param {number} floor 벽 그라데이션의 바닥 밝기(0~1). 낮을수록 아래가 어둡다. 기본 0.70
+                 * @param {number} face  광원을 등진 면의 밝기(0~1). 모서리를 가르는 정도. 기본 0.95
+                 */
+                buildingGradient(floor, face) {
+                    try {
+                        if (typeof Module.XDESetExtrudeGradient !== 'function') { console.warn('이 엔진에는 압출 그라데이션 API가 없습니다(설정에서 앱 동봉 빌드 선택)'); return; }
+                        Module.XDESetExtrudeGradient(true);
+                        if (typeof floor === 'number') Module.XDESetExtrudeGradientFloor(floor);
+                        if (typeof face === 'number') Module.XDESetExtrudeFaceShade(face);
+                        Module.XDRenderData();
+                        console.log(`압출 건물 음영: 바닥 ${floor ?? '유지'}, 면 ${face ?? '유지'}`);
+                    } catch (e) { console.warn('압출 음영 조절 실패:', e.message); }
+                }
+            });
 
             document.getElementById('btnResetView').addEventListener('click', () => {
                 try { localStorage.removeItem('xdv.camera'); } catch (e) { /* 무시 */ }
@@ -4670,9 +4693,11 @@
             try { const v = localStorage.getItem('xdv.workerSource'); if (v !== null && v !== '') return v; } catch (e) { /* 저장소 없음 */ }
             return XD_WORKER_SOURCE_DEFAULT;
         })();
-        const XD_ENGINE_CHOICE = (() => {   // 'latest' 또는 구체 버전
+        const XD_ENGINE_CHOICE = (() => {   // 'local'(앱 동봉) · 'latest' · 구체 버전
             try { const v = localStorage.getItem('xdv.engineVersion'); if (v) return v; } catch (e) { /* 저장소 없음 */ }
-            return 'latest';
+            // 기본은 **앱 동봉 빌드**: 압출 건물의 벽 그라데이션(XDESetExtrudeGradient…)과 파사드 ktx2가
+            // 아직 공개 배포(CDN)에 없다. 공개 버전을 쓰고 싶으면 설정 패널에서 고른다.
+            return 'local';
         })();
         let XD_ENGINE_VERSIONS = [];                 // 공식 배포 버전 목록(최신순), 로드 시 채움
         let XD_ENGINE_VERSION = XD_ENGINE_CHOICE;    // 실제 사용 버전(‘latest’는 목록 최신으로 해석)

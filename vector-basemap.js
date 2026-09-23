@@ -40,11 +40,16 @@
             swReady = Promise.reject(new Error('이 환경에서는 서비스워커를 쓸 수 없습니다'));
             return swReady;
         }
+        // 이미 설치돼 있어도 새로고침 직후에는 제어를 못 잡은 상태로 오는 경우가 있다(실측) →
+        // controllerchange 를 기다리고, 그래도 없으면 claim 을 한 번 더 요청한다.
         swReady = navigator.serviceWorker.register('./vector-tile-sw.js', { type: 'module', updateViaCache: 'none' })
-            .then(() => new Promise((resolve, reject) => {
+            .then((reg) => new Promise((resolve, reject) => {
                 if (navigator.serviceWorker.controller) return resolve();
                 navigator.serviceWorker.addEventListener('controllerchange', () => resolve());
-                setTimeout(() => (navigator.serviceWorker.controller ? resolve() : reject(new Error('서비스워커가 제어를 잡지 못했습니다'))), 8000);
+                navigator.serviceWorker.ready.then(() => {
+                    try { if (reg.active) reg.active.postMessage({ type: 'claim' }); } catch (e) { /* 무시 */ }
+                });
+                setTimeout(() => (navigator.serviceWorker.controller ? resolve() : reject(new Error('서비스워커가 제어를 잡지 못했습니다'))), 12000);
             }));
         return swReady;
     }
