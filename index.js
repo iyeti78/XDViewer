@@ -777,6 +777,7 @@ function sendFile(res, file) {
 // 엔진 파일을 CDN에서 받아 userData에 캐시하고 경로를 돌려준다(같은 출처로 주기 위해).
 const ENGINE_CDN = 'https://cdn.xdworld.kr';
 const OSM_TILE_BASE = 'https://map.xdcloud.kr/mbtiles/styles';
+const OSM_VECTOR_BASE = 'https://map.xdcloud.kr/mbtiles/data/openmaptiles';
 const engineInflight = new Map();
 async function engineFile(version, name) {
     const dir = path.join(app.getPath('userData'), 'engines', version);
@@ -818,6 +819,57 @@ function ensureLocalFileServer() {
     return new Promise((resolve) => {
         localFileServer = http.createServer((req, res) => {
             const urlPath = decodeURIComponent(req.url.split('?')[0]);
+
+            // 벡터 배경지도 음영용 DEM 중계: /__xdhs__/<레벨>/<IDX>/<IDY>.bin → basemap 5m DEM
+            // 렌더 워커가 타일마다 DEM을 받아 음영을 곱한다. 배경 지형 선택과 무관하게 이 레이어를 쓴다.
+            if (urlPath.startsWith('/__xdhs__/')) {
+                const hm = urlPath.match(/(\d+).(\d+).(\d+)\.bin$/);
+                if (!hm) {
+                    res.writeHead(404);
+                    return res.end('Bad dem path');
+                }
+                const target = `https://basemap.egiscloud.com/XDServer/requestLayerNode?Layer=dem_korea_2019_2020_5m`
+                    + `&Level=${hm[1]}&IDX=${hm[2]}&IDY=${hm[3]}&APIKey=E0FDA547-4949-3C18-ACCA-EC29D211B5FF`;
+                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
+                    const buf = Buffer.from(await r.arrayBuffer());
+                    res.writeHead(r.ok ? 200 : r.status, {
+                        'Access-Control-Allow-Origin': '*',
+                        'Cache-Control': 'public, max-age=604800',
+                        'Content-Type': 'application/octet-stream'
+                    });
+                    res.end(buf);
+                }).catch((e) => {
+                    res.writeHead(502);
+                    res.end(e.message);
+                });
+                return;
+            }
+
+            // OSM 벡터타일 중계: /__xdpbf__/data/v3/<z>/<x>/<y>.pbf → TileServer-GL의 openmaptiles
+            // 렌더러(vector-tile-render.js)가 만드는 경로를 그대로 받는다. 래스터와 같은 이유로 중계한다
+            // (타일 서버가 Origin 붙은 요청에 403).
+            if (urlPath.startsWith('/__xdpbf__/')) {
+                const vm = urlPath.match(/(\d+).(\d+).(\d+)\.pbf$/);
+                if (!vm) {
+                    res.writeHead(404);
+                    return res.end('Bad pbf path');
+                }
+                const target = `${OSM_VECTOR_BASE}/${vm[1]}/${vm[2]}/${vm[3]}.pbf`;
+                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
+                    const buf = Buffer.from(await r.arrayBuffer());
+                    if (process.env.XDREQ_DEBUG) console.log(`[srv] pbf ${r.status} ${vm[1]}/${vm[2]}/${vm[3]} ${buf.length}B`);
+                    res.writeHead(r.ok ? 200 : r.status, {
+                        'Access-Control-Allow-Origin': '*',
+                        'Cache-Control': 'public, max-age=604800',
+                        'Content-Type': 'application/x-protobuf'
+                    });
+                    res.end(buf);
+                }).catch((e) => {
+                    res.writeHead(502);
+                    res.end(e.message);
+                });
+                return;
+            }
 
             // OSM 래스터 스타일 중계: /__xdosm__/<스타일>/<z>/<x>/<y>.png
             // 타일 서버(map.xdcloud.kr)가 **Origin 헤더가 붙은 요청에 403**을 돌려준다(실측: Origin 없이는 200).

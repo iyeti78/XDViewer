@@ -1,0 +1,727 @@
+{
+ "version": 8,
+ "name": "Transit (local)",
+ "metadata": {
+  "note": "OSM 사이트의 「사이클 지도」·「교통 지도」 성격을 **우리 v3 타일로** 재현한 로컬 벡터 스타일 생성기.\n\n원본(OpenCycleMap/Thunderforest·CyclOSM, OSM Transport)은 전부 외부 서버의 **래스터**라\n가져오지 않는다. 대신 같은 데이터(OpenMapTiles 스키마)에서 성격만 재현한다 — 실측으로 확인한 재료:\n  transportation.subclass = cycleway / footway / steps / path / subway / light_rail / funicular / cable_car\n  transportation.class    = rail / transit / busway / ferry / aerialway / motorway…minor / path\n  transportation.bicycle  = designated / yes / no   (서울 z12 에서 designated 108개)\n  poi.class               = railway / bus / ferry_terminal / aerialway\n**지하철은 class=transit 이다**(rail 아님) — 실측 서울 z14 221타일: subclass subway 435 /\nrail 412 / light_rail 29 / tram 6 / monorail 5. 선에는 **노선 정체가 없다**(ref·name·network·\ncolour 0건, transportation_name 에 rail/transit 0건) → **노선별 색은 이 스타일로 불가능**하다.\n렌더러가 이해하는 것만 쓴다: 레거시 필터, {base,stops} 줌 보간, fill/line/background.",
+  "station-fill": true
+ },
+ "sources": {
+  "openmaptiles": {
+   "type": "vector",
+   "url": "local://v3"
+  }
+ },
+ "layers": [
+  {
+   "id": "bg",
+   "type": "background",
+   "paint": {
+    "background-color": "#f2f2f4"
+   }
+  },
+  {
+   "id": "landcover-wood",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landcover",
+   "filter": [
+    "in",
+    "class",
+    "wood",
+    "forest"
+   ],
+   "paint": {
+    "fill-color": "#dbe4d6"
+   }
+  },
+  {
+   "id": "landcover-grass",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landcover",
+   "filter": [
+    "in",
+    "class",
+    "grass",
+    "farmland",
+    "scrub"
+   ],
+   "paint": {
+    "fill-color": "#e6eade"
+   }
+  },
+  {
+   "id": "park",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "park",
+   "filter": [
+    "all"
+   ],
+   "paint": {
+    "fill-color": "#e6eade",
+    "fill-opacity": 0.55
+   }
+  },
+  {
+   "id": "landuse-urban",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landuse",
+   "filter": [
+    "in",
+    "class",
+    "residential",
+    "commercial",
+    "industrial",
+    "retail",
+    "suburb",
+    "quarter",
+    "neighbourhood"
+   ],
+   "paint": {
+    "fill-color": "#ececed"
+   }
+  },
+  {
+   "id": "landuse-railway",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landuse",
+   "filter": [
+    "==",
+    "class",
+    "railway"
+   ],
+   "paint": {
+    "fill-color": "#d5d9e3",
+    "fill-opacity": 0.95
+   }
+  },
+  {
+   "id": "water",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "water",
+   "filter": [
+    "all"
+   ],
+   "paint": {
+    "fill-color": "#c3d4e2"
+   }
+  },
+  {
+   "id": "waterway",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "waterway",
+   "filter": [
+    "in",
+    "class",
+    "river",
+    "canal",
+    "stream"
+   ],
+   "paint": {
+    "line-color": "#c3d4e2",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       0.6
+      ],
+      [
+       12,
+       1.4
+      ],
+      [
+       16,
+       3
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "road-minor",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "class",
+    "minor",
+    "service",
+    "track",
+    "path"
+   ],
+   "paint": {
+    "line-color": "#dcdce1",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       0.5
+      ],
+      [
+       14,
+       1
+      ],
+      [
+       17,
+       2.5
+      ]
+     ]
+    },
+    "line-opacity": 0.7
+   },
+   "minzoom": 12
+  },
+  {
+   "id": "road-major",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "class",
+    "motorway",
+    "trunk",
+    "primary",
+    "secondary",
+    "tertiary"
+   ],
+   "paint": {
+    "line-color": "#c9c9d1",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       7,
+       0.6
+      ],
+      [
+       10,
+       1.2
+      ],
+      [
+       13,
+       2.4
+      ],
+      [
+       16,
+       5
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "boundary",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "boundary",
+   "filter": [
+    "<=",
+    "admin_level",
+    4
+   ],
+   "paint": {
+    "line-color": "#9aa0a6",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       4,
+       0.6
+      ],
+      [
+       10,
+       1.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     3,
+     2
+    ],
+    "line-opacity": 0.7
+   }
+  },
+  {
+   "id": "rail-case",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "class",
+    "rail"
+   ],
+   "paint": {
+    "line-color": "#ffffff",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       2.0
+      ],
+      [
+       12,
+       4.0
+      ],
+      [
+       16,
+       7
+      ]
+     ]
+    },
+    "line-opacity": 0.95
+   }
+  },
+  {
+   "id": "rail",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "all",
+    [
+     "==",
+     "class",
+     "rail"
+    ],
+    [
+     "!in",
+     "subclass",
+     "subway",
+     "light_rail",
+     "tram"
+    ]
+   ],
+   "paint": {
+    "line-color": "#4a4a55",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       0.9
+      ],
+      [
+       12,
+       1.8
+      ],
+      [
+       16,
+       3.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     3,
+     2
+    ]
+   }
+  },
+  {
+   "id": "transit-other",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "all",
+    [
+     "==",
+     "class",
+     "transit"
+    ],
+    [
+     "!in",
+     "subclass",
+     "subway",
+     "light_rail",
+     "tram",
+     "monorail",
+     "funicular"
+    ]
+   ],
+   "paint": {
+    "line-color": "#8fa4c6",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       0.8
+      ],
+      [
+       16,
+       2.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     3,
+     2
+    ]
+   }
+  },
+  {
+   "id": "busway",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "class",
+    "busway",
+    "bus_guideway"
+   ],
+   "paint": {
+    "line-color": "#2d6fd0",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       11,
+       1.0
+      ],
+      [
+       13,
+       2.2
+      ],
+      [
+       16,
+       4.2
+      ]
+     ]
+    },
+    "line-opacity": 0.85
+   }
+  },
+  {
+   "id": "tram",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "tram"
+   ],
+   "paint": {
+    "line-color": "#1f9e9e",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       0.9
+      ],
+      [
+       14,
+       1.8
+      ],
+      [
+       17,
+       3.2
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "monorail",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "subclass",
+    "monorail",
+    "funicular"
+   ],
+   "paint": {
+    "line-color": "#c07a2b",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       0.9
+      ],
+      [
+       14,
+       1.8
+      ],
+      [
+       17,
+       3.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     4,
+     2
+    ]
+   }
+  },
+  {
+   "id": "aerialway",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "class",
+    "aerialway"
+   ],
+   "paint": {
+    "line-color": "#b0479a",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       11,
+       0.9
+      ],
+      [
+       16,
+       2.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     5,
+     3
+    ]
+   }
+  },
+  {
+   "id": "ferry",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "class",
+    "ferry"
+   ],
+   "paint": {
+    "line-color": "#3b82b5",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       7,
+       0.8
+      ],
+      [
+       12,
+       1.6
+      ]
+     ]
+    },
+    "line-dasharray": [
+     6,
+     4
+    ],
+    "line-opacity": 0.9
+   }
+  },
+  {
+   "id": "light-rail-case",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "light_rail"
+   ],
+   "paint": {
+    "line-color": "#ffffff",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       9,
+       2.6
+      ],
+      [
+       12,
+       4.6
+      ],
+      [
+       14,
+       6.4
+      ],
+      [
+       16,
+       8.6
+      ]
+     ]
+    },
+    "line-opacity": 0.95
+   }
+  },
+  {
+   "id": "light-rail",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "light_rail"
+   ],
+   "paint": {
+    "line-color": "#8e5bd0",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       9,
+       1.1
+      ],
+      [
+       12,
+       2.6
+      ],
+      [
+       14,
+       4.0
+      ],
+      [
+       16,
+       5.8
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "platform-fill",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "platform"
+   ],
+   "paint": {
+    "fill-color": "#8f95a3",
+    "fill-opacity": 0.55
+   }
+  },
+  {
+   "id": "platform",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "platform"
+   ],
+   "paint": {
+    "line-color": "#6f7585",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       13,
+       0.8
+      ],
+      [
+       14,
+       1.4
+      ],
+      [
+       16,
+       3.2
+      ]
+     ]
+    },
+    "line-opacity": 0.9
+   },
+   "minzoom": 13
+  },
+  {
+   "id": "subway-case",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "subway"
+   ],
+   "paint": {
+    "line-color": "#ffffff",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       3.0
+      ],
+      [
+       11,
+       5.2
+      ],
+      [
+       13,
+       7.0
+      ],
+      [
+       16,
+       11.0
+      ]
+     ]
+    },
+    "line-opacity": 0.95
+   }
+  },
+  {
+   "id": "subway",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "subclass",
+    "subway"
+   ],
+   "paint": {
+    "line-color": "#2b3a67",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       1.4
+      ],
+      [
+       11,
+       3.0
+      ],
+      [
+       13,
+       4.4
+      ],
+      [
+       16,
+       7.5
+      ]
+     ]
+    }
+   }
+  }
+ ]
+}

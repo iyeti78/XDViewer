@@ -1,0 +1,412 @@
+{
+ "version": 8,
+ "name": "Cycle (local)",
+ "metadata": {
+  "note": "OSM 사이트의 「사이클 지도」·「교통 지도」 성격을 **우리 v3 타일로** 재현한 로컬 벡터 스타일 생성기.\n\n원본(OpenCycleMap/Thunderforest·CyclOSM, OSM Transport)은 전부 외부 서버의 **래스터**라\n가져오지 않는다. 대신 같은 데이터(OpenMapTiles 스키마)에서 성격만 재현한다 — 실측으로 확인한 재료:\n  transportation.subclass = cycleway / footway / steps / path / subway / light_rail / funicular / cable_car\n  transportation.class    = rail / transit / busway / ferry / aerialway / motorway…minor / path\n  transportation.bicycle  = designated / yes / no   (서울 z12 에서 designated 108개)\n  poi.class               = railway / bus / ferry_terminal / aerialway\n**지하철은 class=transit 이다**(rail 아님) — 실측 서울 z14 221타일: subclass subway 435 /\nrail 412 / light_rail 29 / tram 6 / monorail 5. 선에는 **노선 정체가 없다**(ref·name·network·\ncolour 0건, transportation_name 에 rail/transit 0건) → **노선별 색은 이 스타일로 불가능**하다.\n렌더러가 이해하는 것만 쓴다: 레거시 필터, {base,stops} 줌 보간, fill/line/background.",
+  "cycle-routes": true
+ },
+ "sources": {
+  "openmaptiles": {
+   "type": "vector",
+   "url": "local://v3"
+  }
+ },
+ "layers": [
+  {
+   "id": "bg",
+   "type": "background",
+   "paint": {
+    "background-color": "#f4f6ef"
+   }
+  },
+  {
+   "id": "landcover-wood",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landcover",
+   "filter": [
+    "in",
+    "class",
+    "wood",
+    "forest"
+   ],
+   "paint": {
+    "fill-color": "#cfe0be"
+   }
+  },
+  {
+   "id": "landcover-grass",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landcover",
+   "filter": [
+    "in",
+    "class",
+    "grass",
+    "farmland",
+    "scrub"
+   ],
+   "paint": {
+    "fill-color": "#e2ebd2"
+   }
+  },
+  {
+   "id": "park",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "park",
+   "filter": [
+    "all"
+   ],
+   "paint": {
+    "fill-color": "#e2ebd2",
+    "fill-opacity": 0.55
+   }
+  },
+  {
+   "id": "landuse-urban",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "landuse",
+   "filter": [
+    "in",
+    "class",
+    "residential",
+    "commercial",
+    "industrial",
+    "retail",
+    "suburb",
+    "quarter",
+    "neighbourhood"
+   ],
+   "paint": {
+    "fill-color": "#eceee8"
+   }
+  },
+  {
+   "id": "water",
+   "type": "fill",
+   "source": "openmaptiles",
+   "source-layer": "water",
+   "filter": [
+    "all"
+   ],
+   "paint": {
+    "fill-color": "#b3d1e6"
+   }
+  },
+  {
+   "id": "waterway",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "waterway",
+   "filter": [
+    "in",
+    "class",
+    "river",
+    "canal",
+    "stream"
+   ],
+   "paint": {
+    "line-color": "#b3d1e6",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       8,
+       0.6
+      ],
+      [
+       12,
+       1.4
+      ],
+      [
+       16,
+       3
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "road-minor",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "class",
+    "minor",
+    "service",
+    "track",
+    "path"
+   ],
+   "paint": {
+    "line-color": "#c9ccc4",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       0.5
+      ],
+      [
+       14,
+       1
+      ],
+      [
+       17,
+       2.5
+      ]
+     ]
+    },
+    "line-opacity": 0.7
+   },
+   "minzoom": 12
+  },
+  {
+   "id": "road-major",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "class",
+    "motorway",
+    "trunk",
+    "primary",
+    "secondary",
+    "tertiary"
+   ],
+   "paint": {
+    "line-color": "#b9bdb2",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       7,
+       0.6
+      ],
+      [
+       10,
+       1.2
+      ],
+      [
+       13,
+       2.4
+      ],
+      [
+       16,
+       5
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "boundary",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "boundary",
+   "filter": [
+    "<=",
+    "admin_level",
+    4
+   ],
+   "paint": {
+    "line-color": "#9aa0a6",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       4,
+       0.6
+      ],
+      [
+       10,
+       1.2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     3,
+     2
+    ],
+    "line-opacity": 0.7
+   }
+  },
+  {
+   "id": "cycle-designated-case",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "any",
+    [
+     "==",
+     "subclass",
+     "cycleway"
+    ],
+    [
+     "==",
+     "bicycle",
+     "designated"
+    ]
+   ],
+   "paint": {
+    "line-color": "#ffffff",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       10,
+       2.4
+      ],
+      [
+       13,
+       4.5
+      ],
+      [
+       16,
+       9
+      ]
+     ]
+    },
+    "line-opacity": 0.9
+   }
+  },
+  {
+   "id": "cycle-designated",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "any",
+    [
+     "==",
+     "subclass",
+     "cycleway"
+    ],
+    [
+     "==",
+     "bicycle",
+     "designated"
+    ]
+   ],
+   "paint": {
+    "line-color": "#1f8a4c",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       10,
+       1.2
+      ],
+      [
+       13,
+       2.6
+      ],
+      [
+       16,
+       5.5
+      ]
+     ]
+    }
+   }
+  },
+  {
+   "id": "cycle-yes",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "bicycle",
+    "yes"
+   ],
+   "paint": {
+    "line-color": "#4fae6f",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       12,
+       1
+      ],
+      [
+       16,
+       3
+      ]
+     ]
+    },
+    "line-dasharray": [
+     4,
+     2
+    ]
+   }
+  },
+  {
+   "id": "foot",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "in",
+    "subclass",
+    "footway",
+    "pedestrian",
+    "steps"
+   ],
+   "paint": {
+    "line-color": "#c8a08a",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       14,
+       0.8
+      ],
+      [
+       17,
+       2
+      ]
+     ]
+    },
+    "line-dasharray": [
+     2,
+     2
+    ],
+    "line-opacity": 0.8
+   },
+   "minzoom": 14
+  },
+  {
+   "id": "rail-faint",
+   "type": "line",
+   "source": "openmaptiles",
+   "source-layer": "transportation",
+   "filter": [
+    "==",
+    "class",
+    "rail"
+   ],
+   "paint": {
+    "line-color": "#a9a9b5",
+    "line-width": {
+     "base": 1,
+     "stops": [
+      [
+       9,
+       0.6
+      ],
+      [
+       14,
+       1.4
+      ]
+     ]
+    },
+    "line-opacity": 0.7
+   }
+  }
+ ]
+}

@@ -259,12 +259,22 @@
                             <option value="8">ArcMap (벡터 하이브리드)</option>
                             <option value="9">ArcMap (위성)</option>
                             <option value="10">OpenStreetMap (래스터)</option>
+                            <option value="14">OSM 벡터 (실시간 렌더)</option>
                             <option value="12">OSM 스타일 (Bright)</option>
                             <option value="13">OSM 스타일 (EGIS 3D)</option>
                             <option value="11">초기화</option>
                         </select>
                     </div>
                     <div class="settings-section">
+                        <!-- 벡터 배경지도일 때만 보이는 스타일 선택 -->
+                        <div id="vectorStyleRow" style="display:none; flex-direction:column; gap:4px; margin-top:8px;">
+                            <div class="settings-label">벡터 스타일</div>
+                            <select id="vectorStyleSelect" class="settings-select"></select>
+                            <label class="settings-checkbox-label" title="지형 음영(hillshade). 벡터 타일에는 지형이 없어 DEM을 함께 받아 음영을 곱한다. 데이터는 13레벨까지 있다">
+                                <input type="checkbox" id="vectorHillshade" checked />
+                                <span>지형 음영</span>
+                            </label>
+                        </div>
                         <div class="settings-label">이미지 품질</div>
                         <select id="basemapQuality" class="settings-select">
                             <option value="low">낮음</option>
@@ -1875,6 +1885,26 @@
                 }
                 clearWmtsBasemap();
 
+                // OSM 벡터: 서비스워커가 pbf를 받아 워커에서 그려 준 타일을 WMTS로 입힌다
+                if (t === 14) {
+                    if (!window.VectorBasemap) { console.error('벡터 배경지도 스크립트를 불러오지 못했습니다'); return; }
+                    const vsel = document.getElementById('vectorStyleSelect');
+                    const vrow = document.getElementById('vectorStyleRow');
+                    window.VectorBasemap.enable(vsel && vsel.value ? vsel.value : undefined).then((tpl) => {
+                        currentWmts = Module.WMTS();
+                        currentWmts.provider = wmtsOption(tpl, 19);   // z19/20은 가상 오버줌
+                        currentWmts.quality = 'middle';
+                        currentWmts.zeroLevel = 3;
+                        currentWmts.refresh();
+                        try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
+                        Module.XDEPlanetRefresh();
+                        if (vrow) vrow.style.display = 'flex';
+                    }).catch((e) => console.error('벡터 배경지도 준비 실패:', e.message));
+                    return;
+                }
+                { const vrow = document.getElementById('vectorStyleRow'); if (vrow) vrow.style.display = 'none'; }
+                try { if (window.VectorBasemap) window.VectorBasemap.disable(); } catch (e) { /* 무시 */ }
+
                 // OSM 래스터 스타일: WMTS가 지구본을 덮으므로 기본 위성 영상은 끈다
                 if (OSM_STYLES[t]) {
                     try {
@@ -1911,6 +1941,35 @@
                     currentBasemap.zerolevelOffset = (quality === 'low') ? 0 : 1;
                     currentBasemap.refresh();
                 }
+            }
+
+            // 벡터 스타일 선택 채우기
+            const vectorStyleSelect = document.getElementById('vectorStyleSelect');
+            if (vectorStyleSelect) {
+                const fill = () => {
+                    if (!window.VectorBasemap || vectorStyleSelect.options.length) return;
+                    for (const st of window.VectorBasemap.styles) {
+                        const o = document.createElement('option');
+                        o.value = st.url; o.textContent = st.name;
+                        vectorStyleSelect.appendChild(o);
+                    }
+                };
+                fill();
+                setTimeout(fill, 1500);     // 스크립트가 늦게 붙는 경우
+                const vectorHillshade = document.getElementById('vectorHillshade');
+                if (vectorHillshade) {
+                    vectorHillshade.addEventListener('change', () => {
+                        if (!window.VectorBasemap) return;
+                        window.VectorBasemap.setHillshade(vectorHillshade.checked);
+                        try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ }
+                    });
+                }
+                vectorStyleSelect.addEventListener('change', () => {
+                    if (!window.VectorBasemap) return;
+                    window.VectorBasemap.setStyle(vectorStyleSelect.value)
+                        .then(() => { try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ } })
+                        .catch((e) => console.error('스타일 변경 실패:', e.message));
+                });
             }
 
             basemapSelect.addEventListener('change', (e) => {
@@ -4599,6 +4658,13 @@
             } catch (e) { /* 포트 없음 */ }
             return `https://cdn.xdworld.kr/${XD_ENGINE_VERSION}/`;
         }
+
+        // OSM 벡터 배경지도(서비스워커 + 렌더 워커) — vector-basemap.js가 window.VectorBasemap을 만든다
+        (function () {
+            const vb = document.createElement('script');
+            vb.src = './vector-basemap.js';
+            document.head.appendChild(vb);
+        })();
 
         // XDWorld 모듈 설정
         var Module = {
