@@ -248,21 +248,10 @@
                     <div class="settings-section">
                         <div class="settings-label">배경지도</div>
                         <select id="basemapSelect" class="settings-select">
-                            <option value="0">기본 (VWorld)</option>
-                            <option value="1">Google (일반)</option>
-                            <option value="2">Google (지형)</option>
-                            <option value="3">Google (벡터 하이브리드)</option>
-                            <option value="4">Google (위성 하이브리드)</option>
-                            <option value="5">Google (위성)</option>
-                            <option value="6">ArcMap (일반)</option>
-                            <option value="7">ArcMap (지형)</option>
-                            <option value="8">ArcMap (벡터 하이브리드)</option>
-                            <option value="9">ArcMap (위성)</option>
-                            <option value="10">OpenStreetMap (래스터)</option>
+                            <option value="0">위성 영상 (기본)</option>
                             <option value="14">OSM 벡터 (실시간 렌더)</option>
-                            <option value="12">OSM 스타일 (Bright)</option>
-                            <option value="13">OSM 스타일 (EGIS 3D)</option>
-                            <option value="11">초기화</option>
+                            <option value="12">OSM 래스터 (Bright)</option>
+                            <option value="13">OSM 래스터 (EGIS 3D)</option>
                         </select>
                     </div>
                     <div class="settings-section">
@@ -274,6 +263,10 @@
                                 <input type="checkbox" id="vectorHillshade" checked />
                                 <span>지형 음영</span>
                             </label>
+                            <label class="settings-checkbox-label" title="지명·POI·도로명 라벨. OSM 벡터타일에서 뽑아 지구본에 세운다">
+                                <input type="checkbox" id="vectorLabels" checked />
+                                <span>라벨 (지명·POI·도로명)</span>
+                            </label>
                         </div>
                         <div class="settings-label">이미지 품질</div>
                         <select id="basemapQuality" class="settings-select">
@@ -283,10 +276,14 @@
                         </select>
                     </div>
                     <div class="settings-section">
-                        <label class="settings-checkbox-label">
-                            <input type="checkbox" id="buildingToggle">
-                            <span>건물 표시</span>
-                        </label>
+                        <div class="settings-label">건물 표시</div>
+                        <!-- 없음 / 압출(OSM 풋프린트) / 심플(블록) / 텍스처(파사드) — 샌드박스와 같은 네 가지 -->
+                        <select id="buildingMode" class="settings-select" title="없음=3D 건물 없음, 압출=OSM 건물 윤곽을 높이만큼 세움, 심플=블록 형태, 텍스처=파사드 사진">
+                            <option value="none" selected>없음</option>
+                            <option value="extrude">압출 (OSM)</option>
+                            <option value="simple">심플</option>
+                            <option value="texture">텍스처</option>
+                        </select>
                         <div class="settings-sub-options" id="buildingOptions">
                             <div class="settings-sub-row">
                                 <span class="settings-sub-label">심플모드</span>
@@ -1868,6 +1865,24 @@
                 };
             }
 
+            // 라벨(지명·POI·도로명) — overlay.js가 OSM 벡터타일에서 뽑아 엔진 객체로 세운다.
+            // 스타일에 맞는 라벨 테마(밝은/어두운/흑백)를 함께 알려 준다.
+            function setLabelsOn(on, styleUrl) {
+                try {
+                    if (!window.poi_map) return;
+                    if (on) {
+                        if (window.setLabelMode && window.VectorBasemap) {
+                            const st = window.VectorBasemap.styles.find(x => x.url === styleUrl);
+                            window.setLabelMode(st ? st.label : 'dark');
+                        }
+                        window.clearPoi();
+                        window.poi_map();
+                    } else {
+                        window.clearPoi();
+                    }
+                } catch (e) { console.warn('라벨 전환 실패:', e.message); }
+            }
+
             function clearWmtsBasemap() {
                 if (!currentWmts) return;
                 try { currentWmts.clear(); } catch (e) { /* 무시 */ }
@@ -1899,10 +1914,13 @@
                         try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
                         Module.XDEPlanetRefresh();
                         if (vrow) vrow.style.display = 'flex';
+                        const lcb = document.getElementById('vectorLabels');
+                        setLabelsOn(!lcb || lcb.checked, vsel && vsel.value);
                     }).catch((e) => console.error('벡터 배경지도 준비 실패:', e.message));
                     return;
                 }
                 { const vrow = document.getElementById('vectorStyleRow'); if (vrow) vrow.style.display = 'none'; }
+                setLabelsOn(false);
                 try { if (window.VectorBasemap) window.VectorBasemap.disable(); } catch (e) { /* 무시 */ }
 
                 // OSM 래스터 스타일: WMTS가 지구본을 덮으므로 기본 위성 영상은 끈다
@@ -1921,26 +1939,9 @@
                 }
 
                 if (t === 0) return;
-                if (t === 11) { basemapSelect.value = '0'; return; }
 
-                switch (t) {
-                    case 1:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'normal'; break;
-                    case 2:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'terrain'; break;
-                    case 3:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'vectorhybrid'; break;
-                    case 4:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'satellitehybrid'; break;
-                    case 5:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'satellite'; break;
-                    case 6:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'normal'; break;
-                    case 7:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'terrain'; break;
-                    case 8:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'vectorhybrid'; break;
-                    case 9:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'satellite'; break;
-                    case 10: currentBasemap = Module.OpenStreetMap(); currentBasemap.layername = 'normal'; break;
-                }
-                if (currentBasemap) {
-                    const quality = basemapQuality.value;
-                    currentBasemap.quality = quality;
-                    currentBasemap.zerolevelOffset = (quality === 'low') ? 0 : 1;
-                    currentBasemap.refresh();
-                }
+
+                // 남은 값은 0(위성)뿐 — 나머지는 위에서 처리했다.
             }
 
             // 벡터 스타일 선택 채우기
@@ -1956,6 +1957,12 @@
                 };
                 fill();
                 setTimeout(fill, 1500);     // 스크립트가 늦게 붙는 경우
+                const vectorLabels = document.getElementById('vectorLabels');
+                if (vectorLabels) {
+                    vectorLabels.addEventListener('change', () => {
+                        setLabelsOn(vectorLabels.checked, vectorStyleSelect && vectorStyleSelect.value);
+                    });
+                }
                 const vectorHillshade = document.getElementById('vectorHillshade');
                 if (vectorHillshade) {
                     vectorHillshade.addEventListener('change', () => {
@@ -1967,7 +1974,11 @@
                 vectorStyleSelect.addEventListener('change', () => {
                     if (!window.VectorBasemap) return;
                     window.VectorBasemap.setStyle(vectorStyleSelect.value)
-                        .then(() => { try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ } })
+                        .then(() => {
+                            try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ }
+                            const lcb = document.getElementById('vectorLabels');
+                            if (!lcb || lcb.checked) setLabelsOn(true, vectorStyleSelect.value);   // 스타일에 맞는 라벨 테마로 다시 굽는다
+                        })
                         .catch((e) => console.error('스타일 변경 실패:', e.message));
                 });
             }
@@ -1977,11 +1988,13 @@
                 applyBasemap(e.target.value);
             });
             basemapQuality.addEventListener('change', () => {
-                if (currentBasemap) {
-                    const quality = basemapQuality.value;
-                    currentBasemap.quality = quality;
-                    currentBasemap.zerolevelOffset = (quality === 'low') ? 0 : 1;
-                    currentBasemap.refresh();
+                // OSM 배경지도(WMTS)의 타일 해상도 단계
+                if (currentWmts) {
+                    try {
+                        currentWmts.quality = basemapQuality.value;
+                        currentWmts.refresh();
+                        Module.XDEPlanetRefresh();
+                    } catch (e) { console.warn('이미지 품질 변경 실패:', e.message); }
                 }
             });
 
@@ -2148,7 +2161,7 @@
 
             // 건물 표시 설정
             let buildingLayer = null;
-            const buildingToggle = document.getElementById('buildingToggle');
+            const buildingModeSel = document.getElementById('buildingMode');
             const buildingOptions = document.getElementById('buildingOptions');
             const simpleModeToggle = document.getElementById('simpleModeToggle');
             const simpleModeText = document.getElementById('simpleModeText');
@@ -2199,15 +2212,33 @@
                 buildingLayer = null;
             }
 
-            buildingToggle.addEventListener('change', () => {
-                if (buildingToggle.checked) {
-                    buildingOptions.classList.add('visible');
-                    addBuildingLayer();
-                } else {
-                    buildingOptions.classList.remove('visible');
-                    removeBuildingLayer();
+            /**
+             * 건물 표시 모드 (샌드박스와 같은 네 가지)
+             *   none    — 3D 건물 없음. 벡터 배경지도라면 타일에 그려진 평면 건물만 보인다.
+             *   extrude — OSM 건물 윤곽을 높이만큼 세운다(overlay.js가 만든다. 라벨 오버레이와 같은 데이터)
+             *   simple  — 파사드 아틀라스를 블록 형태로(엔진 심플 모드 + 외곽선)
+             *   texture — 파사드 사진 그대로
+             */
+            function applyBuildingMode(mode) {
+                const useAtlas = (mode === 'simple' || mode === 'texture');
+                if (useAtlas) addBuildingLayer(); else removeBuildingLayer();
+                try { window.setBuildingVisible && window.setBuildingVisible(mode === 'extrude'); } catch (e) { console.warn('압출 건물 전환 실패:', e.message); }
+                if (useAtlas) {
+                    const simple = (mode === 'simple');
+                    Module.getMap().setSimpleMode(simple);
+                    simpleModeToggle.checked = simple;
+                    simpleModeText.textContent = simple ? 'ON' : 'OFF';
+                    if (simple) {
+                        const renderMode = document.querySelector('input[name="renderMode"]:checked');
+                        if (renderMode) Module.getMap().setRenderMode(parseInt(renderMode.value));
+                        const edge = document.querySelector('input[name="edgeRender"]:checked');
+                        if (edge) Module.SetSimpleModeLineRender(edge.value === 'true');
+                    }
                 }
-            });
+                buildingOptions.classList.toggle('visible', useAtlas);
+                Module.XDRenderData();
+            }
+            buildingModeSel.addEventListener('change', () => applyBuildingMode(buildingModeSel.value));
 
             simpleModeToggle.addEventListener('change', () => {
                 const on = simpleModeToggle.checked;
@@ -3068,10 +3099,10 @@
             }
 
             function ensureShadowAnalysis() {
-                // 건물이 꺼져있으면 자동으로 켜기
-                if (!buildingToggle.checked) {
-                    buildingToggle.checked = true;
-                    buildingToggle.dispatchEvent(new Event('change'));
+                // 그림자를 드리울 건물이 없으면 텍스처 모드로 켠다
+                if (buildingModeSel.value === 'none' || buildingModeSel.value === 'extrude') {
+                    buildingModeSel.value = 'texture';
+                    buildingModeSel.dispatchEvent(new Event('change'));
                 }
                 if (!shadowAnalysis) {
                     shadowAnalysis = Module.getAnalysis();
@@ -3192,9 +3223,9 @@
                 if (shadowToggle.checked) {
                     shadowPanel.style.display = 'block';
                     initShadowPanel();
-                    if (!buildingToggle.checked) {
-                        buildingToggle.checked = true;
-                        buildingToggle.dispatchEvent(new Event('change'));
+                    if (buildingModeSel.value === 'none' || buildingModeSel.value === 'extrude') {
+                        buildingModeSel.value = 'texture';
+                        buildingModeSel.dispatchEvent(new Event('change'));
                     }
                 } else {
                     shadowPanel.style.display = 'none';
@@ -4659,11 +4690,21 @@
             return `https://cdn.xdworld.kr/${XD_ENGINE_VERSION}/`;
         }
 
+        // 라벨(지명·POI·도로명) 오버레이가 쓰는 전역 상태. overlay.js가 이 슬롯에 레이어를 담는다.
+        var GLOBAL = window.GLOBAL || (window.GLOBAL = {
+            placeLayer: null, poiLayer: null, roadLayer: null, peakLayer: null,
+            buildingLayer: null, exLayer: null, hnLayer: null, rdrLayer: null,
+            poiViewportInterval: null, terrainTransition: false
+        });
+
         // OSM 벡터 배경지도(서비스워커 + 렌더 워커) — vector-basemap.js가 window.VectorBasemap을 만든다
         (function () {
-            const vb = document.createElement('script');
-            vb.src = './vector-basemap.js';
-            document.head.appendChild(vb);
+            for (const src of ['./overlay.js', './vector-basemap.js']) {
+                const el = document.createElement('script');
+                el.src = src;
+                el.async = false;               // 순서 유지(overlay.js가 전역을 먼저 정의한다)
+                document.head.appendChild(el);
+            }
         })();
 
         // XDWorld 모듈 설정
