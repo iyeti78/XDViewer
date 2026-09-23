@@ -252,9 +252,23 @@
                             <option value="14">OSM 벡터 (실시간 렌더)</option>
                             <option value="12">OSM 래스터 (Bright)</option>
                             <option value="13">OSM 래스터 (EGIS 3D)</option>
+                            <option value="10">OpenStreetMap (엔진 내장)</option>
+                            <option value="1">Google (일반)</option>
+                            <option value="2">Google (지형)</option>
+                            <option value="3">Google (벡터 하이브리드)</option>
+                            <option value="4">Google (위성 하이브리드)</option>
+                            <option value="5">Google (위성)</option>
+                            <option value="6">ArcMap (일반)</option>
+                            <option value="7">ArcMap (지형)</option>
+                            <option value="8">ArcMap (벡터 하이브리드)</option>
+                            <option value="9">ArcMap (위성)</option>
                         </select>
                     </div>
                     <div class="settings-section">
+                        <label class="settings-checkbox-label" style="margin-top:8px;" title="지명·POI·도로명·산봉우리 라벨. OSM 벡터타일에서 뽑아 지구본에 세운다(배경지도와 무관하게 쓸 수 있다)">
+                            <input type="checkbox" id="vectorLabels" checked />
+                            <span>라벨 (지명·POI·도로명)</span>
+                        </label>
                         <!-- 벡터 배경지도일 때만 보이는 스타일 선택 -->
                         <div id="vectorStyleRow" style="display:none; flex-direction:column; gap:4px; margin-top:8px;">
                             <div class="settings-label">벡터 스타일</div>
@@ -262,10 +276,6 @@
                             <label class="settings-checkbox-label" title="지형 음영(hillshade). 벡터 타일에는 지형이 없어 DEM을 함께 받아 음영을 곱한다. 데이터는 13레벨까지 있다">
                                 <input type="checkbox" id="vectorHillshade" checked />
                                 <span>지형 음영</span>
-                            </label>
-                            <label class="settings-checkbox-label" title="지명·POI·도로명 라벨. OSM 벡터타일에서 뽑아 지구본에 세운다">
-                                <input type="checkbox" id="vectorLabels" checked />
-                                <span>라벨 (지명·POI·도로명)</span>
                             </label>
                         </div>
                         <div class="settings-label">이미지 품질</div>
@@ -1871,9 +1881,11 @@
                 try {
                     if (!window.poi_map) return;
                     if (on) {
-                        if (window.setLabelMode && window.VectorBasemap) {
-                            const st = window.VectorBasemap.styles.find(x => x.url === styleUrl);
-                            window.setLabelMode(st ? st.label : 'dark');
+                        // 배경에 맞는 라벨 테마: 벡터 스타일이면 그 스타일이 정한 테마, 위성·영상 배경이면 light
+                        if (window.setLabelMode) {
+                            const st = styleUrl && window.VectorBasemap
+                                ? window.VectorBasemap.styles.find(x => x.url === styleUrl) : null;
+                            window.setLabelMode(st ? st.label : (styleUrl ? 'dark' : 'light'));
                         }
                         window.clearPoi();
                         window.poi_map();
@@ -1919,8 +1931,9 @@
                     }).catch((e) => console.error('벡터 배경지도 준비 실패:', e.message));
                     return;
                 }
+                // 벡터 전용 설정(스타일·음영)은 감추고, 라벨은 배경에 맞는 테마로 유지한다
                 { const vrow = document.getElementById('vectorStyleRow'); if (vrow) vrow.style.display = 'none'; }
-                setLabelsOn(false);
+                { const lcb = document.getElementById('vectorLabels'); setLabelsOn(!!(lcb && lcb.checked)); }
                 try { if (window.VectorBasemap) window.VectorBasemap.disable(); } catch (e) { /* 무시 */ }
 
                 // OSM 래스터 스타일: WMTS가 지구본을 덮으므로 기본 위성 영상은 끈다
@@ -1941,7 +1954,25 @@
                 if (t === 0) return;
 
 
-                // 남은 값은 0(위성)뿐 — 나머지는 위에서 처리했다.
+                // 엔진이 제공하는 배경지도 프로바이더(위성 영상 위에 덮는다)
+                switch (t) {
+                    case 1:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'normal'; break;
+                    case 2:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'terrain'; break;
+                    case 3:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'vectorhybrid'; break;
+                    case 4:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'satellitehybrid'; break;
+                    case 5:  currentBasemap = Module.GoogleMap(); currentBasemap.layername = 'satellite'; break;
+                    case 6:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'normal'; break;
+                    case 7:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'terrain'; break;
+                    case 8:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'vectorhybrid'; break;
+                    case 9:  currentBasemap = Module.ArcMap(); currentBasemap.layername = 'satellite'; break;
+                    case 10: currentBasemap = Module.OpenStreetMap(); currentBasemap.layername = 'normal'; break;
+                }
+                if (currentBasemap) {
+                    const quality = basemapQuality.value;
+                    currentBasemap.quality = quality;
+                    currentBasemap.zerolevelOffset = (quality === 'low') ? 0 : 1;
+                    currentBasemap.refresh();
+                }
             }
 
             // 벡터 스타일 선택 채우기
@@ -1988,7 +2019,14 @@
                 applyBasemap(e.target.value);
             });
             basemapQuality.addEventListener('change', () => {
-                // OSM 배경지도(WMTS)의 타일 해상도 단계
+                // 프로바이더 배경지도(Google·ArcMap·OSM 내장)
+                if (currentBasemap) {
+                    const quality = basemapQuality.value;
+                    currentBasemap.quality = quality;
+                    currentBasemap.zerolevelOffset = (quality === 'low') ? 0 : 1;
+                    currentBasemap.refresh();
+                }
+                // OSM 벡터·래스터(WMTS)의 타일 해상도 단계
                 if (currentWmts) {
                     try {
                         currentWmts.quality = basemapQuality.value;
