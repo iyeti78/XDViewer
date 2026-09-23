@@ -214,6 +214,7 @@
                         <!-- cdn.xdworld.kr/<버전>/XDWorldEM.js. 바꾸면 앱을 다시 불러온다(엔진 교체는 리로드가 필수) -->
                         <select id="engineVersionSelect" class="settings-select" title="XDWorld 공식 배포 버전(github.com/EgisCorp/XDWorld). 엔진과 워커를 같은 버전으로 씁니다. 변경하면 앱이 다시 로딩됩니다">
                             <option value="latest">최신</option>
+                            <option value="local">앱 동봉 빌드</option>
                         </select>
                     </div>
                     <div class="settings-section">
@@ -1866,7 +1867,10 @@
                 }
             }
 
-            basemapSelect.addEventListener('change', (e) => applyBasemap(e.target.value));
+            basemapSelect.addEventListener('change', (e) => {
+                try { localStorage.setItem('xdv.basemap', e.target.value); } catch (err) { /* 저장소 없음 */ }
+                applyBasemap(e.target.value);
+            });
             basemapQuality.addEventListener('change', () => {
                 if (currentBasemap) {
                     const quality = basemapQuality.value;
@@ -4540,10 +4544,22 @@
             }
         }
 
+        /** 엔진 파일을 받을 기준 주소(로컬 서버 경유). 포트를 못 얻으면 CDN으로 폴백. */
+        function engineBase() {
+            if (XD_ENGINE_VERSION === 'local') return './engine/';      // 앱에 동봉한 빌드(같은 출처)
+            try {
+                const p = window.electronAPI.getLocalServerPort();
+                if (p) return `http://127.0.0.1:${p}/__xdengine__/${XD_ENGINE_VERSION}/`;
+            } catch (e) { /* 포트 없음 */ }
+            return `https://cdn.xdworld.kr/${XD_ENGINE_VERSION}/`;
+        }
+
         // XDWorld 모듈 설정
         var Module = {
             locateFile: function (s) {
-                return "https://cdn.xdworld.kr/" + XD_ENGINE_VERSION + "/" + s; // 모듈 파일 경로 설정 (설정 패널에서 선택, localStorage)
+                // 엔진 파일은 **로컬 서버를 거쳐** 받는다. 페이지가 http라 CDN에서 직접 받으면
+                // wasm 요청이 net::ERR_FAILED로 막힌다(실측). 메인이 받아서 캐시하고 같은 출처로 준다.
+                return engineBase() + s;
             },
             postRun: function () {
                 // 리소스 주소는 엔진 초기화 전에 잡아야 별상자 텍스처를 그때 받는다
@@ -4585,6 +4601,17 @@
                     }, 1500); // fade-out 애니메이션 시간과 동일 (1.5초)
                 }, 3000); // 로딩 완료 후 3초 대기
 
+                // 저장해 둔 배경지도 선택 복원
+                {
+                    let saved = '0';
+                    try { saved = localStorage.getItem('xdv.basemap') || '0'; } catch (e) { /* 저장소 없음 */ }
+                    const sel = document.getElementById('basemapSelect');
+                    if (sel && saved !== '0' && [...sel.options].some(o => o.value === saved)) {
+                        sel.value = saved;
+                        applyBasemap(saved);
+                    }
+                }
+
                 // 우주 배경(별상자)
                 applyStarBox(STARBOX_ON);
 
@@ -4606,7 +4633,9 @@
                 // 공식 배포 목록을 받아 'latest'를 실제 번호로 바꾼 뒤, 그 버전의 워커를 준비한다
                 const rel = await window.electronAPI.listEngineReleases();
                 XD_ENGINE_VERSIONS = (rel && rel.versions) || [];
-                if (XD_ENGINE_CHOICE === 'latest' || !XD_ENGINE_VERSIONS.includes(XD_ENGINE_CHOICE)) {
+                if (XD_ENGINE_CHOICE === 'local') {
+                    XD_ENGINE_VERSION = 'local';                        // 앱에 동봉한 빌드
+                } else if (XD_ENGINE_CHOICE === 'latest' || !XD_ENGINE_VERSIONS.includes(XD_ENGINE_CHOICE)) {
                     XD_ENGINE_VERSION = XD_ENGINE_VERSIONS[0] || '2.30.1';
                 }
                 const w = await window.electronAPI.ensureWorker(XD_ENGINE_VERSION, XD_WORKER_SOURCE);
@@ -4616,7 +4645,7 @@
                 console.warn('버전·워커 준비 실패, 기본값 사용:', e.message);
             }
             const script = document.createElement('script');
-            script.src = "https://cdn.xdworld.kr/" + XD_ENGINE_VERSION + "/XDWorldEM.js";
+            script.src = engineBase() + 'XDWorldEM.js';
             document.body.appendChild(script);
         })();
 

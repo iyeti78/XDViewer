@@ -753,12 +753,97 @@ async function fetchBaseWithRetry(url, attempts = 3) {
     throw lastErr || new Error('fetch failed');
 }
 
+// 파일 하나를 그대로 내보낸다(확장자로 MIME 판정)
+const STATIC_TYPES = {
+    '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+    '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8', '.wasm': 'application/wasm',
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.svg': 'image/svg+xml',
+    '.ico': 'image/x-icon', '.woff': 'font/woff', '.woff2': 'font/woff2', '.ttf': 'font/ttf', '.txt': 'text/plain; charset=utf-8'
+};
+function sendFile(res, file) {
+    fs.readFile(file, (err, buf) => {
+        if (err) {
+            res.writeHead(404);
+            return res.end('No file');
+        }
+        res.writeHead(200, {
+            'Access-Control-Allow-Origin': '*',
+            'Content-Type': STATIC_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream'
+        });
+        res.end(buf);
+    });
+}
+
+// 엔진 파일을 CDN에서 받아 userData에 캐시하고 경로를 돌려준다(같은 출처로 주기 위해).
+const ENGINE_CDN = 'https://cdn.xdworld.kr';
+const engineInflight = new Map();
+async function engineFile(version, name) {
+    const dir = path.join(app.getPath('userData'), 'engines', version);
+    const file = path.join(dir, name);
+    if (fs.existsSync(file) && fs.statSync(file).size > 0) return file;
+    const key = version + '/' + name;
+    if (!engineInflight.has(key)) {
+        engineInflight.set(key, (async () => {
+            const r = await net.fetch(`${ENGINE_CDN}/${version}/${name}`);
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            const buf = Buffer.from(await r.arrayBuffer());
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(file, buf);
+            console.log(`[engine] ${version}/${name} 내려받음 (${buf.length}B)`);
+            return file;
+        })().finally(() => engineInflight.delete(key)));
+    }
+    return engineInflight.get(key);
+}
+
+// 워커 폴더 등록 — 앱 폴더 밖(userData 캐시)에 있는 워커도 같은 출처(http)로 줘야 한다.
+// 페이지가 http라 file: 워커는 브라우저가 차단한다.
+const workerRoots = new Map();
+let workerRootSeq = 0;
+function workerHttpUrl(dir) {
+    const abs = path.resolve(dir);
+    let found = null;
+    for (const [id, d] of workerRoots) { if (d === abs) { found = id; break; } }
+    if (found === null) {
+        found = ++workerRootSeq;
+        workerRoots.set(found, abs);
+    }
+    return `http://127.0.0.1:${localFileServerPort}/__xdworker__/${found}/${WORKER_FILES[0]}`;
+}
+
 function ensureLocalFileServer() {
     if (localFileServer) return Promise.resolve(localFileServerPort);
 
     return new Promise((resolve) => {
         localFileServer = http.createServer((req, res) => {
             const urlPath = decodeURIComponent(req.url.split('?')[0]);
+
+            // 엔진: /__xdengine__/<버전>/<파일> → CDN에서 받아 캐시하고 같은 출처로 준다.
+            // 페이지가 http라 CDN의 wasm을 직접 받으면 net::ERR_FAILED로 막힌다(실측).
+            if (urlPath.startsWith('/__xdengine__/')) {
+                const em = urlPath.match(/^.__xdengine__.([0-9A-Za-z._-]+).([A-Za-z0-9_.-]+)$/);
+                if (!em) {
+                    res.writeHead(404);
+                    return res.end('Bad engine path');
+                }
+                engineFile(em[1], em[2]).then((file) => sendFile(res, file)).catch((e) => {
+                    console.warn(`[srv] 엔진 ${em[1]}/${em[2]} 실패: ${e.message}`);
+                    res.writeHead(502);
+                    res.end(e.message);
+                });
+                return;
+            }
+
+            // 워커: /__xdworker__/<id>/<파일> → 등록해 둔 워커 폴더(앱 폴더 밖 캐시 포함)
+            if (urlPath.startsWith('/__xdworker__/')) {
+                const wm = urlPath.match(/^.__xdworker__.(\d+).([A-Za-z0-9_.-]+)$/);
+                const wdir = wm && workerRoots.get(Number(wm[1]));
+                if (!wdir) {
+                    res.writeHead(404);
+                    return res.end('Unknown worker');
+                }
+                return sendFile(res, path.join(wdir, wm[2]));
+            }
 
             // 로컬 3D Tiles: /__xd3d__/<id>/v<버전>/<타일셋 안 상대경로> → 등록해 둔 폴더의 파일
             // 버전 구간을 두는 이유: 엔진이 타일셋 데이터를 **URL 단위로 캐시**해서 같은 URL을 다시 임포트하면
@@ -940,6 +1025,16 @@ function ensureLocalFileServer() {
                 return res.end(blob);
             }
 
+            // 앱 자체(index.html·style.css·worker/·assets/ …)를 같은 출처로 제공한다.
+            // **file:// 로 띄우면 CORS 이미지 로딩이 막혀** 엔진 WMTS 배경지도가 흰 화면이 된다(실측).
+            {
+                const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+                const appFile = path.join(__dirname, rel);
+                if (!rel.includes('..') && appFile.startsWith(__dirname) && fs.existsSync(appFile) && fs.statSync(appFile).isFile()) {
+                    return sendFile(res, appFile);
+                }
+            }
+
             const filePath = urlPath.substring(1); // 선행 / 제거
             if (process.env.XDREQ_DEBUG && urlPath.startsWith('/__xd')) console.log(`[srv] ??? unrouted ${urlPath}`);
             if (process.env.XDREQ_DEBUG && /\.(png|jpe?g|bil)$/i.test(filePath)) {
@@ -1003,7 +1098,9 @@ function createWindow() {
     
 
     // 브라우저 창에 HTML 파일 로드
-    mainWindow.loadFile(path.join(__dirname, 'index.html'));
+    // **file:// 가 아니라 로컬 HTTP로 띄운다.** file:// 은 출처가 불투명해 CORS 이미지 로딩이 막히고
+    // (엔진 WMTS 배경지도가 흰 화면), 워커도 file: 로만 만들 수 있어 제약이 많다.
+    mainWindow.loadURL(`http://127.0.0.1:${localFileServerPort}/index.html`);
 
     // 앱이 꺼진 상태에서 layer.meta 더블클릭으로 실행된 경우, 경로를 렌더러에 전달
     // (렌더러는 엔진 준비 전까지 큐에 보관 후 처리)
@@ -1090,13 +1187,14 @@ app.whenReady().then(async () => {
             callback({});
         }
     });
+    // 응답에 CORS 허용 헤더가 **없을 때만** 붙인다.
+    // 무조건 추가하면 이미 `Access-Control-Allow-Origin`을 주는 서버(vworld·CDN)에서 헤더가 둘이 되어
+    // 브라우저가 전부 막는다(실측: 앱을 http로 띄운 뒤 타일·wasm 요청이 전부 net::ERR_FAILED).
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
-        callback({
-            responseHeaders: {
-            ...details.responseHeaders,
-            'Access-Control-Allow-Origin': ['*']
-            }
-        });
+        const headers = details.responseHeaders || {};
+        const has = Object.keys(headers).some(k => k.toLowerCase() === 'access-control-allow-origin');
+        if (has) return callback({});
+        callback({ responseHeaders: { ...headers, 'Access-Control-Allow-Origin': ['*'] } });
     });
     // 자동 업데이트 체크 (프로덕션 환경에서만)
     if (app.isPackaged) {
@@ -1212,7 +1310,8 @@ ipcMain.handle('list-engine-releases', async () => {
 const WORKER_FILES = ['XDWorldWorker.js', 'XDWorldWorker.wasm'];
 const workerCacheDir = (version) => path.join(app.getPath('userData'), 'workers', version);
 const hasWorker = (dir) => WORKER_FILES.every(f => { try { return fs.statSync(path.join(dir, f)).size > 0; } catch (_) { return false; } });
-const workerFileUrl = (dir) => 'file:///' + path.join(dir, WORKER_FILES[0]).replace(/\\/g, '/').split('/').map(encodeURIComponent).join('/');
+// 페이지가 http로 뜨므로 워커도 같은 출처(로컬 서버)에서 받는다 — file: 워커는 차단된다.
+const workerFileUrl = (dir) => workerHttpUrl(dir);
 
 async function downloadWorker(version, urlTemplate) {
     const dir = workerCacheDir(version);
