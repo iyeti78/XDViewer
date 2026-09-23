@@ -2491,6 +2491,8 @@ function setBuildingVisible(v) {
 // index.html의 setBaseMap이 호출한다.
 // mode: 하위호환 boolean(true=벡터 dark / false=기본지도 light) 또는 테마 문자열(labelTheme 주석 참고).
 // 벡터 스타일 드롭다운이 스타일마다 어울리는 테마를 넘긴다(index.html VECTOR_STYLES.label).
+// XDViewer: 현재 라벨 테마를 밖에서 확인할 수 있게(디버그·UI 동기화용)
+window.getLabelTheme = function () { return { theme: labelTheme, dark: labelDark, outline: labelOutlineWidth }; };
 function setLabelMode(mode) {
 	let theme = (mode === true) ? "dark" : (mode === false) ? "light" : mode;
 	if (theme !== "light" && theme !== "dark" && theme !== "night" && theme !== "mono") { theme = "dark"; }

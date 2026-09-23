@@ -1894,6 +1894,7 @@
                     }
                 } catch (e) { console.warn('라벨 전환 실패:', e.message); }
             }
+            window.setLabelsOn = setLabelsOn;      // postRun(다른 스코프)에서도 부른다
 
             function clearWmtsBasemap() {
                 if (!currentWmts) return;
@@ -4792,14 +4793,25 @@
                     }, 1500); // fade-out 애니메이션 시간과 동일 (1.5초)
                 }, 3000); // 로딩 완료 후 3초 대기
 
-                // 저장해 둔 배경지도 선택 복원
+                // 저장해 둔 배경지도 선택 복원 + 라벨 시작
+                // **기본(위성)으로 시작할 때도 라벨은 켠다** — applyBasemap을 안 부르면 지명·POI가
+                // 아예 시작되지 않아 "기본 상태에서 POI가 없다"가 된다(실측).
                 {
                     let saved = '0';
                     try { saved = localStorage.getItem('xdv.basemap') || '0'; } catch (e) { /* 저장소 없음 */ }
                     const sel = document.getElementById('basemapSelect');
-                    if (sel && saved !== '0' && [...sel.options].some(o => o.value === saved)) {
-                        sel.value = saved;
+                    if (sel && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+                    if (saved !== '0') {
                         applyBasemap(saved);
+                    } else {
+                        // 엔진이 완전히 자리 잡기 전에 부르면 조용히 실패한다(실측) → 조금 뒤에, 안 되면 한 번 더.
+                        const startLabels = (retry) => {
+                            const lcb = document.getElementById('vectorLabels');
+                            if (lcb && !lcb.checked) return;
+                            if (window.setLabelsOn) window.setLabelsOn(true);   // 위성 배경 → light 테마
+                            if (retry > 0 && !GLOBAL.placeLayer && !GLOBAL.poiLayer) setTimeout(() => startLabels(retry - 1), 3000);
+                        };
+                        setTimeout(() => startLabels(2), 2500);
                     }
                 }
 
