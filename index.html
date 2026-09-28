@@ -1208,24 +1208,9 @@
                 if (!fp) { console.warn('tileset.json에서 위치를 찾지 못해 카메라를 옮기지 않습니다'); return; }
                 Module.getViewCamera().move(new Module.JSVector3D(fp.lon, fp.lat, (fp.maxH || 0) + 1000), 89.9, 0, 0);
                 Module.XDRenderData();
-
-                // 지형 타일이 도착할 때까지 기다린다. 도착 전에는 0이 나오고, 상세 레벨이 올라오는 동안
-                // 값이 계속 바뀌므로(실측 46m→57m) 연속 두 번이 0.5m 안으로 들어올 때까지 본다. 최대 12초.
-                let ground = null, prev = null;
-                for (let i = 0; i < 24; i++) {
-                    await new Promise(r => setTimeout(r, 500));
-                    const h = terrainHeightAround(fp.lon, fp.lat);
-                    if (h === null || Math.abs(h) < 0.01) continue;
-                    if (prev !== null && Math.abs(h - prev) < 0.5) { ground = h; break; }
-                    prev = h;
-                    ground = h;
-                }
-                if (ground === null) return;
-                const base = Number.isFinite(fp.fitH) ? fp.fitH : fp.minH;
-                const offset = Math.round((ground - base) * 10) / 10;
-                if (Math.abs(offset) < 1) return;   // 이미 지형에 맞으면 그대로
-                reimportTilesetWithOffset(ref, offset);
-                console.log(`3D Tiles 지형 맞춤: 기준 높이 ${Math.round(base)}m(${fp.kind}), 지형 ${Math.round(ground)}m → 고도 offset ${offset}m`);
+                // **높이는 건드리지 않는다.** 지형에 맞추는 것은 레이어 설정의 '지형에 맞추기' 버튼을
+                // 누를 때만 한다(사용자 지시) — 데이터 높이를 말없이 바꾸면 원본과 어긋난 줄 모른다.
+                console.log('3D Tiles 위치로 이동했습니다. 지형에 맞추려면 레이어 우클릭 → 설정 → 지형에 맞추기');
             } catch (e) {
                 console.warn('타일셋 자동 배치 실패:', e.message);
             }
