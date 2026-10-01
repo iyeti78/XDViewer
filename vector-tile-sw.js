@@ -69,6 +69,72 @@ let tileSizeFlag = 256;
 // 얹으면 워커 경로와 키가 갈릴 수 있어 걷어냈다 — SW 는 코어 것을 그대로 부른다.
 const applyStyle = applyStyleCore;
 
+// ---- 영상·지형(XDServer) 영구 캐시 (iyeti78_260930) ---------------------------------
+// 실기 "영상이나 지형도 레이어 요청을 서비스워커에서 처리하면". 엔진이 메인 스레드 XHR 로 부르는
+// basemap/3dmap.egiscloud.com/XDServer/requestLayerNode(위성 CompleteMap_2023[_ktx2] · DEM)를
+// Cache API 에 7일 둔다. 서버는 영상에 max-age=1800(30분)만 주고 ETag 가 없어, 30분이 지나거나
+// 재방문하면 **전부 다시 받았다**(실측 남천삼익비치 한 화면 = 영상 113 + DEM 76 요청).
+// index.html 의 XHR 훅(메모리 32MB)은 DEM 을 새로고침 전까지만 들고, L14+ "NG" 대답도 거기서 한다 —
+// 그 요청은 여기까지 안 온다. 여기는 **정상 응답의 영구 저장**만 맡는다.
+//
+// **실패도 200 으로 온다** — 없는 타일에 `200 + text/plain "NG"`(2바이트), 커버리지 밖은 "없음" XML.
+// 그걸 넣으면 구멍이 7일간 박히므로 **200 이면서 text/*·xml 이 아니고 16바이트 이상**인 것만 넣는다
+// (정상은 ktx2·DEM application/octet-stream, jpg image/jpeg — 2026-09-30 확인).
+// 키에서 APIKey 를 뺀다 — 키가 바뀌어도 같은 타일이고, 캐시 키에 비밀이 남을 이유도 없다.
+// 비보안 컨텍스트(http://192.168.x)는 SW 자체가 없어 이 경로도 없다(그땐 서버 max-age 만 남는다).
+const LAYER_HOSTS = ["basemap.egiscloud.com", "3dmap.egiscloud.com"];
+const LAYER_CACHE = "xdlayer-v1";
+const LAYER_TTL_MS = 7 * 24 * 3600 * 1000;
+// 장수 상한(FIFO, pbf-cache.js 와 같은 방식). ktx2 약 17KB · jpg 약 57KB · DEM 약 2~17KB —
+// 데스크톱 6,000장 ≈ ktx2 기준 100MB(jpg 만이면 340MB), 모바일 2,000장.
+const LAYER_CACHE_MAX = /Android|iPhone|iPad|Mobile/i.test(self.navigator.userAgent || "") ? 2000 : 6000;
+const LAYER_STAMP = "x-cached-at";
+let layerPuts = 0;
+let layerStat = { hit: 0, miss: 0, stored: 0, skipped: 0 };		// 검증용 — 페이지가 {type:"layer-stats"} 로 묻는다
+function layerCacheKey(u) {
+	let q = u.searchParams;
+	return "/__xdlayer__/" + [q.get("Layer"), q.get("Level"), q.get("IDX"), q.get("IDY")].join("/");
+}
+async function layerCacheFetch(e, u) {
+	let key = layerCacheKey(u);
+	let cache = null;
+	try {
+		cache = await caches.open(LAYER_CACHE);
+		let hit = await cache.match(key);
+		if (hit && Date.now() - Number(hit.headers.get(LAYER_STAMP) || 0) < LAYER_TTL_MS) {
+			layerStat.hit++;
+			return hit;
+		}
+		if (hit) { cache.delete(key); }		// 만료 — 지우고 새로 받는다
+	} catch (err) { cache = null; }
+	layerStat.miss++;
+	let res = await fetch(e.request);		// 원래 요청 그대로(APIKey 포함) — 실패는 그대로 엔진에 넘긴다
+	if (cache && res.status === 200) {
+		let type = res.headers.get("content-type") || "";
+		if (/^text\/|xml/i.test(type)) { layerStat.skipped++; return res; }
+		let copy = res.clone();
+		e.waitUntil(copy.arrayBuffer().then(async (buf) => {
+			if (buf.byteLength < 16) { layerStat.skipped++; return; }
+			// 합성 응답에 CORS 헤더를 다시 단다 — 엔진 XHR 은 cors 모드라 이게 없으면 읽지 못한다.
+			await cache.put(key, new Response(buf, { headers: {
+				"Content-Type": type || "application/octet-stream",
+				"Access-Control-Allow-Origin": "*",
+				[LAYER_STAMP]: String(Date.now()) } }));
+			layerStat.stored++;
+			if ((++layerPuts & 63) === 0) {
+				let keys = await cache.keys();
+				if (keys.length > LAYER_CACHE_MAX) {
+					for (let k of keys.slice(0, keys.length - LAYER_CACHE_MAX)) { cache.delete(k); }
+				}
+			}
+		}).catch(() => {}));
+	}
+	return res;
+}
+self.addEventListener("message", (ev) => {
+	if (ev.data && ev.data.type === "layer-stats" && ev.ports && ev.ports[0]) { ev.ports[0].postMessage(layerStat); }
+});
+
 // ---- SW 라이프사이클 + fetch 가로채기 --------------------------------------------
 
 self.addEventListener("install", (e) => self.skipWaiting());
@@ -227,6 +293,12 @@ self.addEventListener("fetch", (e) => {
 	// 모듈 워커의 정적 import 는 URL 에 버전을 못 붙이므로, 제어 중인 SW 가 여기서 강제로 새로 받는다.
 	if (u.origin === self.location.origin && APP_JS.indexOf(u.pathname.split("/").pop()) >= 0) {
 		e.respondWith(fetch(e.request, { cache: "reload" }).catch(() => fetch(e.request)));
+		return;
+	}
+
+	// iyeti78_260930 영상·지형(XDServer) 영구 캐시 — 아래 layerCacheFetch 주석.
+	if (LAYER_HOSTS.indexOf(u.hostname) >= 0 && u.pathname.endsWith("/XDServer/requestLayerNode")) {
+		e.respondWith(layerCacheFetch(e, u));
 		return;
 	}
 

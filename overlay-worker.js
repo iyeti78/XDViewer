@@ -9,7 +9,7 @@ let sprite = null;			// { image: ImageBitmap, meta: {...} }
 // iyeti78_260922 원본 pbf 영속 캐시 — **렌더 워커와 같은 Cache API 저장소를 공유한다**.
 // 같은 z14 pbf 를 렌더 워커 ≤4 개 + 이 POI 워커 2 개가 각자 받고 있었다(각자 자기 메모리
 // 캐시만 보고 서로를 모른다). 개발 서버가 no-store 라 브라우저 HTTP 캐시도 안 걸린다.
-import { pbfCacheGet, pbfCachePut } from "./pbf-cache.js";
+import { pbfCacheGet, pbfCachePut, PBF_QUERY } from "./pbf-cache.js";
 
 let cfg = null;				// 메인에서 받은 스타일/색상/크기/URL 상수 (단일 소스)
 // POI 워커 분리(2026-09-07, 사용자 지시 "POI 라벨도 워커를 2개 돌려야 할 것 같아" — 계측 근거는
@@ -240,6 +240,14 @@ let poiColorByClass = true;		// POI 분류색(배지)
 // name:latin 은 자동 음역(→ Seoulsicheong)이다. 섞으면 어느 쪽인지 알 수 없어 따로 고르게 했다.
 // 한자 문화권에서 name:latin 은 믿을 수 없다(실측: 神楽坂眠科 → "shén lè bǎn mián kē" — 중국어 병음).
 function foreignName(props) {
+	// iyeti78_260928 표기 override 를 먼저 본다(overlay.js WATER_NAME_FOREIGN 주석 참고).
+	// 원본 데이터는 그대로 두고 **표시만** 바꾼다 — 키는 name:ko 다.
+	let ov = (cfg && cfg.WATER_NAME_FOREIGN) ? cfg.WATER_NAME_FOREIGN[props["name:ko"]] : null;
+	if (ov) {
+		if (nameLang === "ja" && ov.ja) { return ov.ja; }
+		if (nameLang === "zh" && ov.zh) { return ov.zh; }
+		if (nameLang === "en" && ov.en) { return ov.en; }
+	}
 	if (nameLang === "ja") { return props["name:ja"] || null; }
 	if (nameLang === "zh") { return props["name:zh"] || props["name:zh-Hans"] || props["name:zh-Hant"] || null; }
 	if (nameLang === "latin") { return props["name:latin"] || null; }
@@ -505,7 +513,9 @@ function fetchTile(zoom, tx, ty) {
 	let pending = inflight.get(key);
 	if (pending) { return pending; }
 
-	let subUrl = u => u.replace("{z}", zoom).replace("{x}", tx).replace("{y}", ty);
+	// iyeti78_260928 데이터 버전을 URL 에 붙인다 — 근거는 pbf-cache.js 의 TILE_DATA_VER 주석.
+	// 이 워커의 세 경로(기본·폴백·재시도)가 모두 이 함수를 지나므로 여기 한 곳이면 된다.
+	let subUrl = u => u.replace("{z}", zoom).replace("{x}", tx).replace("{y}", ty) + PBF_QUERY;
 	// **영속 캐시 먼저.** 렌더 워커가 이미 받아 뒀거나 지난 방문에서 남은 것이면 네트워크를 건너뛴다.
 	// 실패해도(캐시 불가 환경) 아래 네트워크 경로로 그대로 흐른다.
 	let url = subUrl(pbfUseAlt && cfg.POI_PBF_URL_ALT ? cfg.POI_PBF_URL_ALT : cfg.POI_PBF_URL);
@@ -574,6 +584,129 @@ function fetchTile(zoom, tx, ty) {
 	return p;
 }
 
+// GBA(GlobalBuildingAtlas) 건물 타일(2026-09-30) — v3 poi/place/road 와 **완전히 다른 호스트·
+// 다른 데이터셋**이라 "g/" 접두사로 tileBuf/tileDone/tileMissing/tileSig/inflight/pendingFetches
+// 네임스페이스를 분리한다(같은 z/x/y 라도 내용이 다르므로 접두사 없이 fetchTile 의 키를 그대로
+// 쓰면 서로 덮어쓴다). 영속 캐시(pbf-cache.js)도 ns="gba" 로 같은 이유로 분리(2026-09-30 그 모듈에
+// ns 매개변수 추가). fetchQueue/동시성 상한은 poi fetch 와 공유 — 전역 동시 연결 수 규약은 하나다.
+// ALT 오리진 폴백은 없다 — 개발용 LAN 단일 호스트라 왕복 재시도로 지연만 늘어난다.
+// iyeti78_260930 **압출 건물 소스는 교체가 아니라 고르기다**(실기 "3D 건물에 버튼을 하나 추가해서 GBA 를
+// 연결해서 볼 수 있게"). 「압출」 = v3 의 "building"(z14), 「GBA」 = GlobalBuildingAtlas "buildings"(**z15**).
+// GBA 는 별도 레이어라 줌도 타일 상한도 v3(POI) 와 따로 간다(실기 "15레벨이 가능한 이유는 어차피 다른
+// 레이어"). z15 타일은 z14 의 1/4 면적이라 **상한을 4배**로 줘야 같은 땅을 덮는다 — z14 상한(14장)을
+// 그대로 쓰면 z15 는 거의 늘 초과해 건물이 통째로 사라진다(이 파일의 bbox 확장 때 실측한 함정).
+// 네임스페이스("o/"·"g/")는 v3 POI job 의 "z/x/y" 와 떨어뜨려 둔다 — 같은 키면 POI job 이 먼저
+// tileDone 을 찍어 건물 fetch 가 null 로 끝난다. 영속 캐시는 OSM 이 v3 와 **같은 ns**(같은 내용이라
+// POI 가 받아 둔 것을 그대로 쓴다), GBA 는 "gba".
+// 행정경계 소스 — v3 pbf 를 그대로 쓴다(fetchBuildingTile 은 src 만 바꾸면 되는 일반 함수다).
+const BOUNDARY_ZOOMS = [14, 12, 10, 8, 6, 4];		// 깊은 것부터 — 상한 안에 드는 첫 줌(handleArea)
+// 상한 49장(7×7). 16·36 이면 9km 고도에서 z12 가 안 들어가 읍면동이 빠졌다(실측 36 → z10). 경계 타일은 작고
+// (z12 수 KB) 대개 캐시다.
+const BOUNDARY_MAX_TILES = 49;
+// 국가 2 · 시도 4 · 시군구 6 · 일반구 7 · 읍면동 8 · 법정동/리 10 (메인 칩: 국가/시도/시=6+7/읍면=8/동=10)
+const BOUNDARY_LEVELS = new Set([2, 4, 6, 7, 8, 10]);
+function boundarySource() {
+	return { name: "bnd", ns: "bnd/", url: ((pbfUseAlt && cfg.POI_PBF_URL_ALT) ? cfg.POI_PBF_URL_ALT : cfg.POI_PBF_URL) + PBF_QUERY, cacheNs: undefined };
+}
+// 타일의 boundary 레이어 → 등급별 선 묶음. **해상 경계(maritime)는 뺀다** — 바다 위 영해선이라 지도에서 국경으로
+// 읽히지 않고(실측 부산 z6: 해상 4 / 육상 2), 지형 높이가 없는 곳이라 선이 떠 보인다.
+// 좌표는 Float64Array(lon,lat 교대) + 파트 길이로 넘겨 **전송(transfer)** 한다 — z10 타일 하나가 2천 점이다.
+function processBoundaryTile(buf, tileX, tileY, zoom) {
+	let items = [], transfer = [];
+	let layer = new VectorTile(new Pbf(buf)).layers.boundary;
+	if (layer == null) { return { items: items, transfer: transfer }; }
+	let byLevel = new Map();		// level → { coords: number[], parts: number[] }
+	for (let i = 0; i < layer.length; i++) {
+		let f = layer.feature(i);
+		let p = f.properties;
+		let lv = +p.admin_level;
+		if (!BOUNDARY_LEVELS.has(lv) || p.maritime === 1 || p.maritime === true) { continue; }
+		let acc = byLevel.get(lv);
+		if (acc == null) { acc = { coords: [], parts: [] }; byLevel.set(lv, acc); }
+		for (let ring of f.loadGeometry()) {
+			if (ring.length < 2) { continue; }
+			for (let pt of ring) {
+				let ll = tileLocalToLonLat(tileX, tileY, zoom, f.extent, pt.x, pt.y);
+				acc.coords.push(ll[0], ll[1]);
+			}
+			acc.parts.push(ring.length);
+		}
+	}
+	for (let [lv, acc] of byLevel) {
+		if (acc.parts.length === 0) { continue; }
+		let coords = new Float64Array(acc.coords);
+		transfer.push(coords.buffer);
+		items.push({ boundary: true, tile: zoom + "/" + tileX + "/" + tileY, zoom: zoom, level: lv, coords: coords, parts: acc.parts });
+	}
+	return { items: items, transfer: transfer };
+}
+
+let bldSrc = null;			// handleArea 가 area 요청마다 정한다(processTile 의 지붕 인덱스도 이걸 본다)
+function buildingSourceFor(name) {
+	if (name === "gba") {
+		// cap: 건물 시야 최대 4,000m 반경(8km 사각형)을 z15 로 덮는 장수 — 위도 37.5° 에서 z15 한 장이 약 970m 라
+		// 한 변 9~10장 = 최대 100장. 넘치면 handleArea 가 가까운 것부터 자른다.
+		return { name: "gba", ns: "g/", zoom: cfg.GBA_ZOOM, layer: "buildings", cap: cfg.GBA_MAX_TILES,
+			max: cfg.BUILDING_MAX_GBA, url: cfg.GBA_PBF_URL, cacheNs: "gba" };
+	}
+	return { name: "osm", ns: "o/", zoom: cfg.POI_FETCH_ZOOM, layer: "building", cap: cfg.MAX_TILES_PER_ZOOM,
+		max: cfg.BUILDING_MAX, url: ((pbfUseAlt && cfg.POI_PBF_URL_ALT) ? cfg.POI_PBF_URL_ALT : cfg.POI_PBF_URL) + PBF_QUERY, cacheNs: undefined };
+}
+function fetchBuildingTile(zoom, tx, ty, src) {
+	let key = src.ns + zoom + "/" + tx + "/" + ty;
+	if (tileDone.has(key) || tileMissing.has(key)) { return Promise.resolve(null); }
+	let hit = tileBuf.get(key);
+	if (hit !== undefined) { tileBuf.delete(key); tileBuf.set(key, hit); return Promise.resolve(hit); }
+	let pending = inflight.get(key);
+	if (pending) { return pending; }
+	if (!src.url) { return Promise.resolve(null); }
+	let url = src.url.replace("{z}", zoom).replace("{x}", tx).replace("{y}", ty);
+	let p = pbfCacheGet(zoom, tx, ty, src.cacheNs).then(cached => {
+		if (inflight.get(key) !== p) { return null; }	// fetchTile 과 같은 경합 방지(위 주석 참고)
+		if (cached != null) {
+			tileBuf.set(key, cached);
+			while (tileBuf.size > TILE_BUF_MAX) {
+				let evictKey = tileBuf.keys().next().value;
+				tileBuf.delete(evictKey);
+				dropParseCache(evictKey, true);
+			}
+			inflight.delete(key);
+			return cached;
+		}
+		return new Promise(resolve => {
+			let run = () => {
+				let controller = new AbortController();
+				pendingFetches.set(key, controller);
+				return fetch(url, { signal: controller.signal })
+					.then(res => {
+						if (res.ok) { return res.arrayBuffer(); }
+						if (res.status === 404) { tileMissing.add(key); }
+						return null;
+					})
+					.catch(() => null)
+					.then(buf => {
+						pendingFetches.delete(key);
+						inflight.delete(key);
+						if (buf != null) {
+							pbfCachePut(zoom, tx, ty, buf, src.cacheNs);
+							tileBuf.set(key, buf);
+							while (tileBuf.size > TILE_BUF_MAX) {
+								let evictKey = tileBuf.keys().next().value;
+								tileBuf.delete(evictKey);
+								dropParseCache(evictKey, true);
+							}
+						}
+						resolve(buf);
+					});
+			};
+			fetchQueue.push({ key: key, run: run });
+			pumpFetchQueue();
+		});
+	});
+	inflight.set(key, p);
+	return p;
+}
+
 // 뷰포트가 이동해 더 이상 필요없는(=이번 wantedKeys에 없는) 타일 요청을 취소한다.
 // 아직 대기 중이면 큐에서 바로 제거(네트워크조차 안 나감), 이미 네트워크 중이면 abort.
 // inflight 에서도 지워 나중에 다시 필요해지면 재요청된다(취소된 요청의 Promise 를 물려주면 안 된다).
@@ -598,10 +731,11 @@ function cancelStaleFetches(wantedKeys) {
 // loadPlace/loadPoi/loadRoad/loadHouse: 체크박스 상태 — 꺼진 종류는 아예 안 받아온다.
 // loadHouse(건물번호)는 2026-09-08 이전엔 loadPoi 에 얹혀 있었다 — 지금은 지명 줄의 칩(overlay.js
 // houseActive)로 옮겨졌다. **exclude*** 는 범례 칩(2026-09-08, class 단위 필터) — 이미 켜진 종류
-// 안에서 분류만 골라 끈다. hidePeakKind/hideRiverKind 는 「산/강」 칩(kind 단위 필터 — mountain_peak/
+// 안에서 분류만 골라 끈다. hidePeakKind/hideRiverKind 는 「자연」 칩(kind 단위 필터 — mountain_peak/
 // waterway+water_name 은 class 축이 없어 place/poi/road 와 다른 방식이다, overlay.js 주석 참고).
 function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buildingFilter, loadPlace, loadPoi, loadRoad, loadBuilding, loadPeak, loadHouse,
-	excludePlaceClasses, excludePoiClasses, excludeRoadClasses, excludeRoadStructs, hidePeakKind, hideRiverKind) {
+	excludePlaceClasses, excludePoiClasses, excludeRoadClasses, excludeRoadStructs, hidePeakKind, hideRiverKind, buildingSource, loadBoundary, boundaryRect) {
+	bldSrc = buildingSourceFor(buildingSource);
 	tiltDeg = (tilt == null) ? 90 : tilt;
 	tiltFactor = Math.max(0.3, Math.min(1, tiltDeg / 90));
 	excludePlaceSet = new Set(excludePlaceClasses || []);
@@ -640,10 +774,10 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 				kindsByZoom.get(z).push("transportation_name");
 			}
 		}
-		if (loadBuilding) {
-			if (!kindsByZoom.has(cfg.POI_FETCH_ZOOM)) kindsByZoom.set(cfg.POI_FETCH_ZOOM, []);
-			kindsByZoom.get(cfg.POI_FETCH_ZOOM).push("building");
-		}
+		// 건물은 2026-09-30 부터 kindsByZoom(v3) 에 안 넣는다 — GBA 로 소스가 옮겨가 완전히 다른
+		// 호스트/타일셋이라 v3 job 에 섞으면 같은 자리에 두 소스가 겹쳐 그려진다(Z-파이팅).
+		// 아래(kindsByZoom 루프 뒤) buildingPlan 이 같은 zoom(POI_FETCH_ZOOM)의 타일 범위를 별도로
+		// 구해 fetchBuildingTile 로 독립 처리한다 — wantRoofIdx(POI 지붕)만 이 루프의 흔적을 아직 본다.
 		if (loadPeak) {
 			// 산봉우리는 **z7~z12 에만 있다**(서버 실측 — z6 이하와 z14 에는 레이어가 아예 없다).
 			// kind 문자열이 곧 소스레이어 이름이다.
@@ -654,7 +788,7 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 					kindsByZoom.get(z).push("mountain_peak");
 				}
 			}
-			// 강 이름은 같은 칩(「산/강」)이 켠다 — 줌 분포가 산과 달라 목록을 따로 둔다(overlay.js 주석).
+			// 강 이름은 같은 칩(「자연」)이 켠다 — 줌 분포가 산과 달라 목록을 따로 둔다(overlay.js 주석).
 			// **hideRiverKind(2026-09-08, 「한강」칩)** — waterway 뿐 아니라 water_name(호수·만)도
 			// 같이 뺀다. 둘 다 RIVER_COLOR 를 그대로 쓰는 "물 이름"이라 같은 칩으로 묶었다(overlay.js
 			// PLACE_LEGEND_GROUPS 주석 참고, 아래 water_name 블록도 이 칩을 본다).
@@ -689,6 +823,86 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 	}
 	let areaSig = areaSignature(camAlt, placeCenter || roadCenter);
 
+	// 건물 전용 타일 플랜(GBA, 2026-09-30) — kindsByZoom(v3) 과 완전히 분리된 목록이다(위 주석,
+	// "건물은 kindsByZoom 에 안 넣는다"). **loadBuilding 만 켜져 있고 나머지가 전부 꺼져 있어도**
+	// (kindsByZoom 이 통째로 빌 수 있다) 건물은 나와야 하므로, 아래 kindsByZoom.size===0 조기반환
+	// 판정에도 이 결과가 같이 들어간다. 타일 범위는 다른 kind 들과 같은 줌(POI_FETCH_ZOOM)·같은
+	// rect 를 쓴다(building 은 옛 v3 시절에도 항상 이 줌 하나였다).
+	// iyeti78_260930 **행정경계(boundary) 전용 플랜** — 실기 "라벨을 그리려고 어차피 쿼리를 날리는데 체크박스로
+	// 행정경계를 표시하자". 같은 v3 pbf 의 boundary 레이어를 선으로 보낸다. 건물처럼 **별도 네임스페이스("bnd/")**
+	// 로 받는다 — tileDone 은 라벨 종류를 구분하지 않아서, 같은 "z/x/y" 에 얹으면 지명 때문에 이미 "다 봤음"인
+	// 타일에서 경계를 영영 못 뽑는다(setPeakVisible 의 retile 주석과 같은 함정). 캐시 ns 는 v3 와 같아(내용이 같다)
+	// 네트워크는 대개 영속 캐시에서 끝난다.
+	// **줌은 한 번에 하나만** — 같은 경계가 z4·z6·z8… 에 겹쳐 있어 둘 이상 그리면 이중선이 된다. 상한 안에서
+	// **가장 깊은 줌**을 고른다(깊을수록 선이 정확하다). 짝수 줌만 쓴다 — 데이터가 짝수 줌에서 등급이 바뀐다
+	// (실측 서울·부산: z4~8 국가·시도, z10 시군구 추가, z12+ 읍면동).
+	let boundaryPlan = [], boundaryWanted = new Set(), boundaryZoom = -1;
+	// 범위는 **지형 bbox 가 아니라 카메라 둘레**(메인 boundaryRect, 반경 = 고도 × 2). 지형 bbox 는 가장 깊은 줌
+	// 타일들의 합이라 9km 고도에서 z14 몇 장(화면 앞쪽 일부)만 덮었다 — 경계는 화면 전체에 있어야 읽힌다.
+	if (workerRole !== "secondary" && loadBoundary) {
+		let br = boundaryRect || rect;
+		for (let bz of BOUNDARY_ZOOMS) {
+			let a = lonLatToTile(br.minx, br.maxy, bz), b = lonLatToTile(br.maxx, br.miny, bz);
+			if ((b.x - a.x + 1) * (b.y - a.y + 1) > BOUNDARY_MAX_TILES) { continue; }
+			boundaryZoom = bz;
+			let src = boundarySource();
+			for (let tx = a.x; tx <= b.x; tx++) {
+				for (let ty = a.y; ty <= b.y; ty++) {
+					let key = src.ns + bz + "/" + tx + "/" + ty;
+					boundaryWanted.add(key);
+					if (tileDone.has(key) || tileMissing.has(key)) { continue; }
+					boundaryPlan.push({ tx: tx, ty: ty, zoom: bz, src: src });
+				}
+			}
+			break;
+		}
+		// 줌을 알린다 — 메인이 다른 줌의 선을 걷는다(안 걷으면 고도를 바꿀 때 이중선이 된다).
+		self.postMessage({ type: "boundaryZoom", zoom: boundaryZoom });
+	}
+	let buildingPlan = [];
+	let buildingWanted = new Set();
+	if (workerRole !== "secondary" && loadBuilding) {
+		let bz = bldSrc.zoom;
+		// iyeti78_260930 **GBA 는 지형 bbox 가 아니라 카메라 둘레(건물 시야 반경)로 받는다**(실기 "GBA 건물만
+		// 15레벨이라서 좀 더 넓게"). 메인이 GBA 일 때 buildingFilter 를 그 사각형으로 보낸다(overlay.js).
+		// 그리고 **상한을 넘어도 통째로 버리지 않고 가까운 타일부터 상한만큼** 받는다 — 옛 규칙(넘으면
+		// 스킵)을 넓은 범위에 그대로 쓰면 고도를 조금만 올려도 건물이 전부 사라진다. OSM 은 옛 동작 그대로.
+		let bRect = (bldSrc.name === "gba" && buildingFilter != null) ? buildingFilter : rect;
+		let bMinTile = lonLatToTile(bRect.minx, bRect.maxy, bz);
+		let bMaxTile = lonLatToTile(bRect.maxx, bRect.miny, bz);
+		let bTileCount = (bMaxTile.x - bMinTile.x + 1) * (bMaxTile.y - bMinTile.y + 1);
+		if (bldSrc.name === "gba") {
+			let cx = (bRect.minx + bRect.maxx) / 2, cy = (bRect.miny + bRect.maxy) / 2;
+			let ct = lonLatToTile(cx, cy, bz);
+			let tiles = [];
+			for (let tx = bMinTile.x; tx <= bMaxTile.x; tx++) {
+				for (let ty = bMinTile.y; ty <= bMaxTile.y; ty++) { tiles.push([tx, ty, (tx - ct.x) * (tx - ct.x) + (ty - ct.y) * (ty - ct.y)]); }
+			}
+			tiles.sort(function (a, b) { return a[2] - b[2]; });	// 가까운 것부터 — 예산도 근경부터 쓴다
+			if (tiles.length > bldSrc.cap) {
+				if (POI_LOG) console.log("[bld] gba z" + bz + " 타일 " + tiles.length + "장 → 가까운 " + bldSrc.cap + "장만");
+				tiles.length = bldSrc.cap;
+			}
+			for (let t of tiles) {
+				let gkey = bldSrc.ns + bz + "/" + t[0] + "/" + t[1];
+				buildingWanted.add(gkey);
+				if (tileDone.has(gkey) || tileMissing.has(gkey) || tileSig.get(gkey) === areaSig) { continue; }
+				buildingPlan.push({ tx: t[0], ty: t[1], zoom: bz });
+			}
+		} else if (bTileCount <= bldSrc.cap) {
+			for (let tx = bMinTile.x; tx <= bMaxTile.x; tx++) {
+				for (let ty = bMinTile.y; ty <= bMaxTile.y; ty++) {
+					let gkey = bldSrc.ns + bz + "/" + tx + "/" + ty;
+					buildingWanted.add(gkey);
+					if (tileDone.has(gkey) || tileMissing.has(gkey) || tileSig.get(gkey) === areaSig) { continue; }
+					buildingPlan.push({ tx: tx, ty: ty, zoom: bz });
+				}
+			}
+		} else if (POI_LOG) {
+			console.log("[bld] " + bldSrc.name + " z" + bz + " 스킵: 타일 " + bTileCount + "장 > 상한 " + bldSrc.cap);
+		}
+	}
+
 	// ── 지하철 출입구 POI (2026-09-03, 실기 "지하철 출입구도 가까이 가면 poi로 표현하자") ──
 	// **타일 플랜 앞에, 그리고 `plan.length === 0`·`kindsByZoom.size === 0` 조기 반환 앞에** 둔다 —
 	// 카메라가 멈춰 있으면 볼 타일이 없어 플랜이 비는데(tileSig 가 같다) 그때도 출구는 나와야 한다.
@@ -701,7 +915,7 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 		emitCycleNames(roadCenter || placeCenter, camAlt);
 		emitHikingNames(roadCenter || placeCenter, camAlt);
 	}
-	if (kindsByZoom.size === 0) {
+	if (kindsByZoom.size === 0 && buildingWanted.size === 0 && boundaryWanted.size === 0) {
 		cancelStaleFetches(new Set());	// 아무 종류도 안 보임 → 진행 중이던 요청 전부 취소
 		return;
 	}
@@ -751,14 +965,18 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 			}
 		}
 	}
+	for (let gk of buildingWanted) { wanted.add(gk); }
+	for (let bk of boundaryWanted) { wanted.add(bk); }	// 행정경계도 같은 취소 판정에	// building(GBA) 도 같은 취소 판정에 넣는다(위 areaSig 주석)
 	cancelStaleFetches(wanted);
 
 	// **볼 타일이 하나도 없으면 여기서 끝.** 예전에는 이 판정 전에 rebuildOccupancy를 무조건
 	// 돌렸는데, poiPlaced가 수만 개면 정지 상태에서도 area 요청마다(지형 bbox 변화 감지 등)
 	// 수만 번의 셀 키 문자열 생성이 반복됐다. 점유 그리드는 실제로 타일을 팔 때만 필요하다.
-	if (plan.length === 0) { return; }
+	// buildingPlan 도 같이 본다 — v3 plan 이 비어도(다른 종류가 전부 꺼져 있어도) 건물만 새로
+	// 봐야 할 타일이 있으면 계속 진행해야 한다.
+	if (plan.length === 0 && buildingPlan.length === 0 && boundaryPlan.length === 0) { return; }
 
-	buildingBudget = cfg.BUILDING_MAX;	// area 요청마다 건물 예산 리셋
+	buildingBudget = bldSrc.max;	// area 요청마다 건물 예산 리셋(소스별 — GBA 는 밀도 22배)
 	bldStat = { tried: 0, added: 0, budget: 0, span: 0, hole: 0, filter: 0, dup: 0, small: 0, cat: 0 };
 	poiStat = { tried: 0, added: 0, shop: 0, far: 0, cell: 0, dup: 0, noname: 0 };
 	peakStat = { added: 0, saddle: 0, noEle: 0, far: 0, dup: 0 };
@@ -769,9 +987,14 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 
 	for (let job of plan) {
 		(function (tx, ty, zoom, kinds, wantRoofIdx) {
-			fetchTile(zoom, tx, ty).then(buf => {
+			// **wantRoofIdx 인 job 은 GBA 건물 타일도 같이 받는다**(2026-09-30) — POI 지붕 인덱스의
+			// 재료가 이제 v3 pbf 가 아니라 별도 호스트에 있다(위 processTile 주석). fetchBuildingTile
+			// 은 buildingPlan 의 몫과 **캐시를 공유**하므로(같은 "g/z/x/y" 키) 이중 네트워크가 아니다.
+			// OSM 소스면 지붕 재료가 **같은 v3 타일 안**("building")에 있어 따로 받지 않는다(processTile 이 buf 를 쓴다).
+			let bldBufP = (wantRoofIdx && bldSrc.name === "gba") ? fetchBuildingTile(zoom, tx, ty, bldSrc) : Promise.resolve(null);
+			Promise.all([fetchTile(zoom, tx, ty), bldBufP]).then(([buf, bldBuf]) => {
 				if (!buf) { return; }
-				let { items, transfer, deferred } = processTile(buf, tx, ty, zoom, kinds, poiFilter, placeCenter, camAlt, roadCenter, buildingFilter, wantRoofIdx);
+				let { items, transfer, deferred } = processTile(buf, tx, ty, zoom, kinds, poiFilter, placeCenter, camAlt, roadCenter, buildingFilter, wantRoofIdx, bldBuf);
 				// 일시적 사유로 버린 게 없으면 이 타일은 끝 — 버퍼도 버려 메모리를 아낀다.
 				// 남은 게 있으면 버퍼를 들고 있다가 **조건이 바뀌었을 때** 다시 판다(areaSignature).
 				let tkey = zoom + "/" + tx + "/" + ty;
@@ -794,14 +1017,8 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 					console.log("[peak] 추가=" + peakStat.added + " | 고개제외=" + peakStat.saddle
 						+ " 고도없음=" + peakStat.noEle + " 거리밖=" + peakStat.far + " 중복=" + peakStat.dup);
 				}
-				if (POI_LOG && kinds.indexOf("building") !== -1 && bldStat.tried > 0) {
-					console.log("[bld] 시도=" + bldStat.tried + " 추가=" + bldStat.added
-						+ " | 예산소진=" + bldStat.budget + " 중복=" + bldStat.dup
-						+ " span초과=" + bldStat.span + " 구멍판정=" + bldStat.hole
-						+ " 필터밖=" + bldStat.filter + " 3점미만=" + bldStat.small
-						+ " 분류=" + bldStat.cat + "/" + bldStat.added
-						+ " (예산 " + buildingBudget + "/" + cfg.BUILDING_MAX + ")");
-				}
+				// **"building" 은 여기 kinds 에 절대 없다**(2026-09-30 GBA 분리) — bldStat 로그는
+				// 아래 buildingPlan 전용 디스패치 루프에서 찍는다.
 				if (items.length > 0) {
 					self.postMessage({ type: "labels", items: items }, transfer);
 				}
@@ -812,6 +1029,51 @@ function handleArea(rect, poiFilter, placeCenter, camAlt, tilt, roadCenter, buil
 				self.postMessage({ type: "error", message: "tile " + zoom + "/" + tx + "/" + ty + ": " + (err && err.stack || err) });
 			});
 		})(job.tx, job.ty, job.zoom, job.kinds, job.wantRoofIdx);
+	}
+
+	// 행정경계 디스패치(위 boundaryPlan 주석). 카메라와 무관한 데이터라 한 번 뽑으면 그 타일은 끝이다.
+	for (let job of boundaryPlan) {
+		(function (tx, ty, zoom, src) {
+			fetchBuildingTile(zoom, tx, ty, src).then(buf => {
+				if (!buf) { return; }
+				let tkey = src.ns + zoom + "/" + tx + "/" + ty;
+				let r = processBoundaryTile(buf, tx, ty, zoom);
+				tileDone.add(tkey); tileBuf.delete(tkey);
+				if (r.items.length > 0) { self.postMessage({ type: "labels", items: r.items }, r.transfer); }
+			}).catch(err => {
+				self.postMessage({ type: "error", message: "boundary tile " + zoom + "/" + tx + "/" + ty + ": " + (err && err.stack || err) });
+			});
+		})(job.tx, job.ty, job.zoom, job.src);
+	}
+
+	// 건물(GBA) 전용 디스패치 — v3 plan 과 별도 루프(2026-09-30). fetchBuildingTile 은 위 wantRoofIdx
+	// job 과 캐시를 공유하므로("g/z/x/y" 키), 어느 쪽이 먼저 요청해도 네트워크는 한 번만 나간다.
+	for (let job of buildingPlan) {
+		(function (tx, ty, zoom, src) {
+			fetchBuildingTile(zoom, tx, ty, src).then(buf => {
+				if (!buf) { return; }
+				let { items, deferred, budgetDeferred } = processBuildingTile(buf, tx, ty, zoom, buildingFilter, src);
+				let tkey = src.ns + zoom + "/" + tx + "/" + ty;
+				if (deferred === 0) { tileDone.add(tkey); tileBuf.delete(tkey); tileSig.delete(tkey); dropParseCache(tkey, false); }
+				// iyeti78_260930 **예산으로 보류한 타일은 "같은 조건이면 건너뛰기"(tileSig)를 걸지 않는다.**
+				// 걸면 카메라가 멈춰 있는 동안 영영 다시 안 본다(실측 GBA 넓힌 뒤: 81장 중 52장에서 멈춤 —
+				// 오늘 아침 "필터 밖" 보류와 같은 모양의 함정). 대신 메인에 한 번 더 요청해 달라고 알려
+				// **가까운 것부터 여러 번에 나눠** 채운다(플랜이 거리순이다). 이미 세운 건물은 seen 이 걸러 낸다.
+				else if (budgetDeferred > 0) { tileSig.delete(tkey); self.postMessage({ type: "bldMore" }); }
+				else { tileSig.set(tkey, areaSig); }
+				if (POI_LOG && bldStat.tried > 0) {
+					console.log("[bld] 시도=" + bldStat.tried + " 추가=" + bldStat.added
+						+ " | 예산소진=" + bldStat.budget + " 중복=" + bldStat.dup
+						+ " span초과=" + bldStat.span + " 구멍판정=" + bldStat.hole
+						+ " 필터밖=" + bldStat.filter + " 3점미만=" + bldStat.small
+						+ " 분류=" + bldStat.cat + "/" + bldStat.added
+						+ " (예산 " + buildingBudget + "/" + cfg.BUILDING_MAX + ")");
+				}
+				if (items.length > 0) { self.postMessage({ type: "labels", items: items }, []); }
+			}).catch(err => {
+				self.postMessage({ type: "error", message: "gba tile " + zoom + "/" + tx + "/" + ty + ": " + (err && err.stack || err) });
+			});
+		})(job.tx, job.ty, job.zoom, bldSrc);
 	}
 }
 
@@ -1640,11 +1902,105 @@ function pointInRingLL(x, y, r) {
 	return inside;
 }
 
+// 압출 건물 렌더 — GBA(GlobalBuildingAtlas) 전용 job(2026-09-30). v3 pbf 의 옛 "building" kind
+// 블록(processTile 안에 있었다)을 로직 그대로 옮겼다 — 바뀐 것은 다른 fetch(fetchBuildingTile,
+// 다른 호스트·다른 타일셋)·다른 레이어명(복수 "buildings", v3 는 단수)·소스 라이선스 필터뿐이다.
+// height 필드는 이미 m 단위 소수 1자리라 buildingHeight() 는 무수정(1순위 parseFloat 가 그대로 먹는다).
+// **거리 필터는 바운딩 박스로**(경계에 걸친 건물이 몸통은 안쪽인데 탈락하는 것 방지, 계측 16~27개/area).
+function processBuildingTile(buf, tileX, tileY, zoom, buildingFilter, src) {
+	let deferred = 0;
+	let budgetDeferred = 0;		// 예산 소진으로 보류한 수 — 카메라와 무관한 사유라 다음 요청에 바로 이어 받는다
+	let items = [];
+	let tile = new VectorTile(new Pbf(buf));
+	let tileKey = src.ns + zoom + "/" + tileX + "/" + tileY;	// fetchBuildingTile/roofIdx 와 같은 네임스페이스
+	let layer = tile.layers[src.layer];	// GBA 는 복수 "buildings", v3 는 단수 "building"(헷갈리지 말 것)
+	if (layer == null) { return { items: items, deferred: 0 }; }
+	let layerFeatures = getLayerFeatures(tileKey, src.layer, layer);
+	// roofIdx 프리스캔(processTile)이 같은 타일을 먼저 봤으면 tileMedianHeight 는 그때 이미 채워졌다
+	// (같은 재료 — 다시 구해도 값은 같다. 두 job 순서가 어느 쪽이 먼저여도 안전하도록 여기서도 구한다).
+	try { tileMedianHeight = computeTileMedianHeight(layerFeatures); } catch (e) {}
+	// 소스 라이선스 필터(배포 전 결정 대기, 2026-09-30 자리만) — ?bldgsrc=odbl 이면 osm/ms 만 남긴다.
+	// v3 에는 source 속성이 없다 — OSM 소스에 걸면 전부 탈락하므로 GBA 에만 건다.
+	let srcFilter = (src.name === "gba" && cfg.BUILDING_SRC_ODBL_ONLY) ? new Set(cfg.BUILDING_SRC_ODBL || []) : null;
+	for (let i = 0; i < layerFeatures.length; i++) {
+		let feature = layerFeatures[i];
+		bldStat.tried++;
+		if (buildingBudget <= 0) { bldStat.budget++; deferred++; budgetDeferred++; continue; }	// area 예산 소진
+		let bProps = feature.properties;
+		if (srcFilter != null && !srcFilter.has(bProps.source)) { bldStat.filter++; continue; }	// 카메라 무관 사유 — deferred 아님
+		let g = feature.loadGeometry();
+		if (!g || g.length === 0) { continue; }
+		// iyeti78_260930 **GBA pbf 는 feature id 를 안 채운다** — TileJSON 설명문에 "no feature ids" 라고
+		// 적혀 있다. `feature.id` 를 쓰면 전부 undefined 라 한 채가 seen 에 들어가는 순간 **그 뒤 모든 건물이** 
+		// 중복으로 버려진다(실측: 전 세계에서 1채만 렌더). housenumber(아래)가 같은 사유로 이미 타일 좌표를 쓴다.
+		// v3(OSM) 는 id 가 있다 — 그걸 써야 타일 경계에 걸친 같은 건물이 두 번 서지 않는다(옛 동작).
+		let id = (feature.id != null) ? "bld_" + feature.id : "bld_" + zoom + "_" + tileX + "_" + tileY + "_" + i;
+		if (seen.has(id)) { bldStat.dup++; continue; }
+		// 외곽 링만(구멍은 반대 winding → 제외). 멀티폴리곤은 외곽이 여러 개 → 각각 별개 폴리곤으로.
+		let sign0 = ringArea(g[0]) >= 0 ? 1 : -1;
+		let rings = [];
+		let fx0 = Infinity, fy0 = Infinity, fx1 = -Infinity, fy1 = -Infinity;	// 피처 전체 박스
+		for (let ring of g) {
+			if (ring.length < 3) { bldStat.small++; continue; }
+			if ((ringArea(ring) >= 0 ? 1 : -1) !== sign0) { bldStat.hole++; continue; }	// 구멍 스킵
+			let r = [];
+			let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
+			for (let p of ring) {
+				let ll = tileLocalToLonLat(tileX, tileY, zoom, feature.extent, p.x, p.y);
+				r.push([ll[0], ll[1]]);
+				if (ll[0] < minLon) { minLon = ll[0]; } if (ll[0] > maxLon) { maxLon = ll[0]; }
+				if (ll[1] < minLat) { minLat = ll[1]; } if (ll[1] > maxLat) { maxLat = ll[1]; }
+			}
+			// 비정상 초대형 footprint(자기교차/클립 아티팩트) 스킵
+			let spanM = Math.max((maxLon - minLon) * 111320 * Math.cos(minLat * Math.PI / 180), (maxLat - minLat) * 111320);
+			if (spanM > cfg.BUILDING_MAX_SPAN) { bldStat.span++; continue; }
+			// winding 통일(경위도 기준 부호 양수=CCW) → 소스별 감김방향 차이로 압출 면방향이 뒤집히는 것 방지.
+			let a2 = 0;
+			for (let i2 = 0, j2 = r.length - 1; i2 < r.length; j2 = i2++) { a2 += r[j2][0] * r[i2][1] - r[i2][0] * r[j2][1]; }
+			if (a2 < 0) { r.reverse(); }
+			if (minLon < fx0) { fx0 = minLon; } if (maxLon > fx1) { fx1 = maxLon; }
+			if (minLat < fy0) { fy0 = minLat; } if (maxLat > fy1) { fy1 = maxLat; }
+			rings.push(r);
+		}
+		if (rings.length === 0) { continue; }
+		if (buildingFilter != null
+			&& (fx1 < buildingFilter.minx || fx0 > buildingFilter.maxx
+				|| fy1 < buildingFilter.miny || fy0 > buildingFilter.maxy)) {
+			bldStat.filter++; deferred++; continue;
+		}
+		seen.add(id);
+		bldStat.added++;
+		// 카테고리 — GBA 에는 class/type/building 태그가 없어 항상 null(OTHER). item.cat 은 이제
+		// 색에 안 쓰이는 선택 추출용 메타(2026-09-18 규모색 전환, overlay.js 주석)라 회귀 없음.
+		let cat = null;
+		if (BLD_CATEGORY) {
+			if (!bldPropsLogged) {
+				bldPropsLogged = true;
+				console.log("[poi] GBA building 피처 속성 예:", JSON.stringify(bProps));	// 필드 실측(1회) — height/source 확인용
+			}
+			cat = BLD_TAG_CAT[bProps.class || bProps.type || bProps.building] || null;
+			if (cat != null) { bldStat.cat++; }
+		}
+		items.push({
+			building: true, id: id, rings: rings, height: buildingHeight(bProps),
+			cat: cat || undefined,
+			colour: bProps.colour || undefined,	// GBA 필드에 없음 — 항상 undefined, 메인 기본(규모색)으로 폴백
+			tile: zoom + "/" + tileX + "/" + tileY	// **prefix 없음** — tileCamView()/buildingBatchTiles 가 "z/x/y" 표준 슬리피 좌표를 기대(overlay.js)
+		});
+		buildingBudget--;
+	}
+	return { items: items, deferred: deferred, budgetDeferred: budgetDeferred };
+}
+
 // wantRoofIdx: 2026-09-07 POI 워커 분리 — 예전엔 "kinds 에 poi 와 building 이 둘 다 있으면"으로
 // 안에서 판정했다(같은 워커가 poi/building/housenumber 를 전부 처리하던 시절엔 그걸로 충분했다).
 // 워커를 갈라 hn_ 전용 워커가 "housenumber" 단일 kind 만 받는 지금은 그 조건이 항상 거짓이 되어
 // 지붕 인덱스를 못 만든다 — 그래서 loadBuilding 여부를 **호출자가 직접** 넘긴다(handleArea 참고).
-function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, camAlt, roadCenter, buildingFilter, wantRoofIdx) {
+// bldBuf: 2026-09-30 GBA 전환 — 압출 건물이 v3(같은 pbf 의 "building" 레이어)에서 GlobalBuildingAtlas
+// (다른 호스트·다른 타일셋, 레이어명 복수 "buildings")로 옮겨가며 **POI 지붕 인덱스의 재료도 같이
+// 옮겨야 한다**(GBA fetch, handleArea 가 wantRoofIdx 인 job 에 한해 미리 받아 넘긴다). null 이면
+// 아직 못 받았거나(재파싱 때 다시 옴) building 로딩이 꺼진 경우 — 지붕 없이(hroof=0) 그대로 둔다.
+function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, camAlt, roadCenter, buildingFilter, wantRoofIdx, bldBuf) {
 	let deferred = 0;
 	let tile = new VectorTile(new Pbf(buf));
 	let tileKey = zoom + "/" + tileX + "/" + tileY;	// handleArea 의 tkey 와 동일 — 파싱 캐시 키
@@ -1656,6 +2012,9 @@ function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, cam
 	// 카테고리가 갈리는 POI 만 타일 좌표로 모아 둔다. 건물 footprint 포함 판정(공간조인)에 쓴다.
 	let bldPois = null, bldPoisExtent = 4096;
 	// 2026-08-12 "OSM 에 등록된 카테고리만" 지시 — POI 공간조인·이름 추론은 끄고 태그만 쓴다
+	// (이미 false 라 죽어 있던 블록인데, 2026-09-30 GBA 분리로 `kinds.indexOf("building")` 조건까지
+	// 항상 거짓이 된다 — kinds 는 이제 이 값을 절대 안 갖는다. 되살릴 일이 있으면 그 전에
+	// bldPois 도 GBA 소스를 봐야 한다는 것부터 다시 설계할 것.)
 	const BLD_POI_JOIN = false;
 	if (BLD_POI_JOIN && BLD_CATEGORY && kinds.indexOf("building") !== -1 && tile.layers.poi != null) {
 		bldPois = [];
@@ -1679,38 +2038,46 @@ function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, cam
 		}
 	}
 
-	// **POI 지붕 인덱스 (2026-08-28).** "POI 자리에 건물이 있으면 상점이 아니면 건물 위에" —
-	// 같은 타일의 building 레이어 외곽 링을 lon/lat 로 풀어 bbox 와 함께 모아 두고, poi 분기가
-	// 점-내-다각형으로 지붕 높이(roof)를 찾는다. kinds 순서(poi 가 building 보다 앞)와 무관하도록
-	// 별도 프리스캔으로 한다. 건물 로딩이 켜져 있을 때만(kinds 에 building) — 압출이 보일 때만 의미.
+	// **POI 지붕 인덱스 (2026-08-28, 2026-09-30 GBA 로 소스 교체).** "POI 자리에 건물이 있으면
+	// 상점이 아니면 건물 위에" — 건물 외곽 링을 lon/lat 로 풀어 bbox 와 함께 모아 두고, poi 분기가
+	// 점-내-다각형으로 지붕 높이(roof)를 찾는다. **건물이 GBA(다른 호스트·다른 타일셋, 레이어명
+	// 복수 "buildings")로 옮겨가며 이 타일(bldBuf)도 handleArea 가 별도로 fetch 해 넘긴 것** —
+	// 같은 pbf 안의 "building" 레이어가 아니다(v3 는 더 이상 안 쓴다). bldBuf 가 아직 없으면
+	// (네트워크 미도착) 지붕 없이 진행 — deferred 가 아니라 그냥 hroof=0, 다음 재파싱에 채워진다.
 	let roofIdx = null;
-	if (wantRoofIdx && tile.layers.building != null) {
-		roofIdx = [];
-		let bl = tile.layers.building;
-		// building 레이어 디코드는 poi 요청에 "building" 이 kinds 에 없어도 필요하다(지붕 판정) —
-		// 캐시 키는 kind 이름만 보므로, 아래 본 루프가 나중에 building 을 또 요청해도 여기서 이미
-		// 만든 캐시를 그대로 재사용한다(피처를 두 번 안 깐다).
-		let blFeatures = getLayerFeatures(tileKey, "building", bl);
-		try { tileMedianHeight = computeTileMedianHeight(blFeatures); } catch (e) {}	// buildingHeight 폴백 재료
-		for (let bi = 0; bi < blFeatures.length; bi++) {
-			let f = blFeatures[bi];
-			let g = f.loadGeometry();
-			if (!g || g.length === 0) { continue; }
-			let h = buildingHeight(f.properties);
-			if (!(h > 0)) { continue; }
-			let sign0 = ringArea(g[0]) >= 0 ? 1 : -1;
-			for (let ring of g) {
-				if (ring.length < 3) { continue; }
-				if ((ringArea(ring) >= 0 ? 1 : -1) !== sign0) { continue; }	// 구멍 링 제외
-				let r = [];
-				let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-				for (let pt of ring) {
-					let ll2 = tileLocalToLonLat(tileX, tileY, zoom, f.extent, pt.x, pt.y);
-					r.push(ll2);
-					if (ll2[0] < x0) { x0 = ll2[0]; } if (ll2[0] > x1) { x1 = ll2[0]; }
-					if (ll2[1] < y0) { y0 = ll2[1]; } if (ll2[1] > y1) { y1 = ll2[1]; }
+	let roofSrc = bldSrc || buildingSourceFor("osm");
+	let roofBuf = bldBuf || (roofSrc.name === "osm" ? buf : null);	// OSM = 같은 v3 타일의 "building"
+	if (wantRoofIdx && roofBuf != null) {
+		let bldTileKey = roofSrc.ns + zoom + "/" + tileX + "/" + tileY;	// fetchBuildingTile 과 같은 네임스페이스
+		let btile = new VectorTile(new Pbf(roofBuf));
+		let bl = btile.layers[roofSrc.layer];
+		if (bl != null) {
+			roofIdx = [];
+			// building 레이어 디코드는 poi 요청에 "building" 이 kinds 에 없어도 필요하다(지붕 판정) —
+			// 캐시 키는 tileKey(GBA 네임스페이스)+kind 이므로, 건물 렌더 job(processBuildingTile)이
+			// 같은 타일을 나중에(또는 먼저) 처리해도 여기서 이미 만든 캐시를 그대로 재사용한다.
+			let blFeatures = getLayerFeatures(bldTileKey, roofSrc.layer, bl);
+			try { tileMedianHeight = computeTileMedianHeight(blFeatures); } catch (e) {}	// buildingHeight 폴백 재료
+			for (let bi = 0; bi < blFeatures.length; bi++) {
+				let f = blFeatures[bi];
+				let g = f.loadGeometry();
+				if (!g || g.length === 0) { continue; }
+				let h = buildingHeight(f.properties);
+				if (!(h > 0)) { continue; }
+				let sign0 = ringArea(g[0]) >= 0 ? 1 : -1;
+				for (let ring of g) {
+					if (ring.length < 3) { continue; }
+					if ((ringArea(ring) >= 0 ? 1 : -1) !== sign0) { continue; }	// 구멍 링 제외
+					let r = [];
+					let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+					for (let pt of ring) {
+						let ll2 = tileLocalToLonLat(tileX, tileY, zoom, f.extent, pt.x, pt.y);
+						r.push(ll2);
+						if (ll2[0] < x0) { x0 = ll2[0]; } if (ll2[0] > x1) { x1 = ll2[0]; }
+						if (ll2[1] < y0) { y0 = ll2[1]; } if (ll2[1] > y1) { y1 = ll2[1]; }
+					}
+					roofIdx.push({ r: r, x0: x0, y0: y0, x1: x1, y1: y1, h: h });
 				}
-				roofIdx.push({ r: r, x0: x0, y0: y0, x1: x1, y1: y1, h: h });
 			}
 		}
 	}
@@ -1773,11 +2140,10 @@ function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, cam
 		if (layer == null) {
 			continue;
 		}
-		// 이 레이어의 피처 디코드(속성+geometry) — 타일+kind 캐시. building 은 roofIdx 프리스캔이
-		// 먼저 만들어 뒀을 수 있어(위 참고) 그때는 여기서 재사용만 한다(재디코드 없음).
+		// 이 레이어의 피처 디코드(속성+geometry) — 타일+kind 캐시.
 		let layerFeatures = getLayerFeatures(tileKey, kind, layer);
-		// 건물 타일이면 "주변 건물과 비슷한 높이"(우선순위 ③)의 재료를 먼저 만든다.
-		tileMedianHeight = (kind === "building") ? computeTileMedianHeight(layerFeatures) : 0;
+		// kind 는 여기서 절대 "building" 이 아니다(2026-09-30 GBA 분리, 위 주석) — tileMedianHeight
+		// 는 roofIdx 블록이 bldBuf 로부터 이미 채워 뒀으면 그 값을 그대로 두고 건드리지 않는다.
 
 		// **poi 는 rank(중요도, 작을수록 중요) 순으로 순회한다(2026-09-01).** 밀집 제거(셀 점유)가
 		// 선착순이라 파일 순서대로면 사소한 매장이 병원·학교 자리를 선점한다 — rank 가 우선권을 갖게.
@@ -1803,78 +2169,10 @@ function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, cam
 		for (let i = 0; i < layerFeatures.length; i++) {
 			let feature = layerFeatures[order ? order[i] : i];
 
-			// 건물은 이름이 없으므로 name 가드 전에 처리. 모든 링(외곽+구멍+멀티폴리곤) + 높이 전송.
-			if (kind === "building") {
-				bldStat.tried++;
-				if (buildingBudget <= 0) { bldStat.budget++; deferred++; continue; }	// area 예산 소진
-				let g = feature.loadGeometry();
-				if (!g || g.length === 0) { continue; }
-				let id = "bld_" + feature.id;
-				if (seen.has(id)) { bldStat.dup++; continue; }
-				// 외곽 링만(구멍은 반대 winding → 제외). 멀티폴리곤은 외곽이 여러 개 → 각각 별개 폴리곤으로.
-				let sign0 = ringArea(g[0]) >= 0 ? 1 : -1;
-				let rings = [];
-				let fx0 = Infinity, fy0 = Infinity, fx1 = -Infinity, fy1 = -Infinity;	// 피처 전체 박스
-				for (let ring of g) {
-					if (ring.length < 3) { bldStat.small++; continue; }
-					if ((ringArea(ring) >= 0 ? 1 : -1) !== sign0) { bldStat.hole++; continue; }	// 구멍 스킵
-					let r = [];
-					let minLon = Infinity, maxLon = -Infinity, minLat = Infinity, maxLat = -Infinity;
-					for (let p of ring) {
-						let ll = tileLocalToLonLat(tileX, tileY, zoom, feature.extent, p.x, p.y);
-						r.push([ll[0], ll[1]]);
-						if (ll[0] < minLon) { minLon = ll[0]; } if (ll[0] > maxLon) { maxLon = ll[0]; }
-						if (ll[1] < minLat) { minLat = ll[1]; } if (ll[1] > maxLat) { maxLat = ll[1]; }
-					}
-					// 비정상 초대형 footprint(자기교차/클립 아티팩트) 스킵
-					let spanM = Math.max((maxLon - minLon) * 111320 * Math.cos(minLat * Math.PI / 180), (maxLat - minLat) * 111320);
-					if (spanM > cfg.BUILDING_MAX_SPAN) { bldStat.span++; continue; }
-					// winding 통일(경위도 기준 부호 양수=CCW) → 소스별 감김방향 차이로 압출 면방향이 뒤집히는 것 방지.
-					// (엔진이 반대 방향을 원하면 아래 부등호 < 를 > 로 바꾸면 전부 일괄 반전됨)
-					let a2 = 0;
-					for (let i = 0, j = r.length - 1; i < r.length; j = i++) { a2 += r[j][0] * r[i][1] - r[i][0] * r[j][1]; }
-					if (a2 < 0) { r.reverse(); }
-					if (minLon < fx0) { fx0 = minLon; } if (maxLon > fx1) { fx1 = maxLon; }
-					if (minLat < fy0) { fy0 = minLat; } if (maxLat > fy1) { fy1 = maxLat; }
-					rings.push(r);
-				}
-				if (rings.length === 0) { continue; }
-				// **거리 필터는 바운딩 박스로 본다.** 예전엔 첫 링의 첫 꼭짓점 하나로 판정해서, 경계에
-				// 걸친 건물은 몸통이 안쪽에 있어도 통째로 탈락했다(계측: area 요청마다 16~27개).
-				if (buildingFilter != null
-					&& (fx1 < buildingFilter.minx || fx0 > buildingFilter.maxx
-						|| fy1 < buildingFilter.miny || fy0 > buildingFilter.maxy)) {
-					bldStat.filter++; deferred++; continue;
-				}
-				seen.add(id);
-				bldStat.added++;
-				// (OBB 인스턴싱 판정은 제거 — 병합 배치가 원본 링을 그대로 쓴다. 2026-08-12)
-				// 카테고리 — BLD_CATEGORY=false 면 계산 생략(위 게이트로 bldPois 도 null)
-				let bProps = feature.properties;
-				let cat = null;
-				if (BLD_CATEGORY) {
-					if (!bldPropsLogged) {
-						bldPropsLogged = true;
-						console.log("[poi] building 피처 속성 예:", JSON.stringify(bProps));	// 타일 태그 실측(1회)
-					}
-					// **OSM 태그만** (2026-08-12 지시) — 추론(POI 조인·이름) 없이, 태그에 명시된
-					// 용도만 색을 준다. 매칭 안 되면 null → OTHER(회색).
-					cat = BLD_TAG_CAT[bProps.class || bProps.type || bProps.building] || null;
-					if (cat != null) { bldStat.cat++; }
-				}
-				items.push({
-					building: true, id: id, rings: rings, height: buildingHeight(bProps),
-					cat: cat || undefined,
-					// OSM 에 입력된 실제 외벽색(building:colour). **이 소스에는 building=* 태그가 없어**
-					// 용도 분류가 불가능하지만(실측 속성: render_height/render_min_height/colour/hide_3d),
-					// colour 는 일부 건물이 갖고 있어(서울 z14 실측 41/153) 그대로 쓰면 화면이 단조롭지
-					// 않다. 값은 "#rrggbb" 와 색 이름("brown")이 섞여 오므로 파싱은 메인이 한다.
-					colour: bProps.colour || undefined,
-					tile: zoom + "/" + tileX + "/" + tileY	// handleArea 의 tkey 포맷과 동일
-				});
-				buildingBudget--;
-				continue;
-			}
+			// **건물(kind==="building")은 2026-09-30 이후 여기 안 온다** — GBA 로 소스가 옮겨가며
+			// 별도 job(processBuildingTile, handleArea 가 GBA 타일로 직접 부른다)으로 완전히
+			// 분리했다(같은 자리에 v3+GBA 발자국을 겹쳐 그리면 Z-파이팅). kindsByZoom 이 "building"을
+			// 더 이상 push 하지 않으므로 이 kind 값 자체가 안 들어온다 — 아래는 그 근거만 남긴다.
 
 			let name = feature.properties["name:ko"] || feature.properties.name;
 			if (!name) {
@@ -2137,6 +2435,17 @@ function processTile(buf, tileX, tileY, zoom, kinds, poiFilter, placeCenter, cam
 				transfer.push(kimg.data.buffer);
 			} else if (kind === "aerodrome_label") {
 				// ── 공항(2026-09-01) — name + IATA 코드 2행 ─────────────────────
+				// iyeti78_260929 **군용 비행장은 라벨을 만들지 않는다**(실기 지시).
+				// 이 소스레이어에만 military 가 있다 — poi 레이어에는 없고(실측 13,724건 중 0),
+				// landuse 에 89건 있으나 라벨로도 색으로도 쓰지 않아 화면에 안 나온다.
+				//
+				// **이 필터는 완전하지 않다.** 실측(한반도 z11 전역, aerodrome_label 145종):
+				// military 54 · other 90 · international 1. `other` 90 안에 북창공군기지·
+				// 진해공군기지·미림비행장 같은 군 시설이 섞여 있다 — planetiler(openmaptiles
+				// 프로파일)가 OSM 에 `military=airfield` 태그가 붙은 것만 military 로 넣기 때문이다.
+				// 태그가 없으면 other 로 떨어진다. 전부 빼려면 타일 생성 단계에서 선별 규칙을
+				// 정해야 한다(이름 패턴 또는 OSM 원본 태그) — 여기서는 분류로 거르는 데까지만 한다.
+				if (cls === "military") { continue; }
 				// IATA 코드가 없는 소형 비행장·활공장(실측 "G 420 Airport")은 가까이서만.
 				let iata = feature.properties.iata ? String(feature.properties.iata) : null;
 				let afar = iata ? (cfg.AERO_FAR || 150000) : 30000;
@@ -2616,11 +2925,22 @@ self.onmessage = async (e) => {
 		return;
 	}
 
+	if (msg.type === 'retileBoundary') {
+		// 행정경계를 다시 뽑게 한다(켜기·등급 칩 켜기) — "bnd/" 완료 표시만 지운다(다른 종류는 그대로).
+		for (let k of Array.from(tileDone)) { if (k.indexOf("bnd/") === 0) { tileDone.delete(k); } }
+		return;
+	}
+
 	if (msg.type === 'refillBuildings') {
 		if (cfg == null) { return; }	// init 전 도착 — 아직 본 타일이 없으니 지울 것도 없다
-		let z14 = String(cfg.POI_FETCH_ZOOM);
-		for (let k of Array.from(tileDone)) { if (k.split("/")[0] === z14) { tileDone.delete(k); } }
-		for (let k of Array.from(tileSig)) { if (k[0].split("/")[0] === z14) { tileSig.delete(k[0]); } }
+		// **2026-09-30 GBA 분리 이후 건물 타일 키는 "g/"+z14 (fetchBuildingTile 네임스페이스)다** —
+		// v3 의 평범한 "z14/x/y" 는 이제 poi/place/road 몫이라 그걸 지우면 건물과 무관한 재파싱만
+		// 유발하고, 정작 지워야 할 건물 완료표시는 그대로 남아 재요청이 안 나간다(실기 함정 그대로
+		// 재발할 뻔했다 — GBA 로 옮기며 키 네임스페이스가 바뀐 걸 여기서 놓칠 뻔).
+		// 2026-09-30 소스 선택 이후로는 "o/"(OSM z14)·"g/"(GBA z15, 지붕용 z14) 두 접두사다 — 줌은 가리지 않는다.
+		let isBld = k => k.indexOf("o/") === 0 || k.indexOf("g/") === 0;
+		for (let k of Array.from(tileDone)) { if (isBld(k)) { tileDone.delete(k); } }
+		for (let k of Array.from(tileSig.keys())) { if (isBld(k)) { tileSig.delete(k); } }
 		return;
 	}
 
@@ -2628,7 +2948,7 @@ self.onmessage = async (e) => {
 		if (Pbf == null) { return; }	// 아직 init 안 됨
 		try {
 			handleArea(msg.rect, msg.poiFilter, msg.placeCenter, msg.camAlt, msg.tilt, msg.roadCenter, msg.buildingFilter, msg.loadPlace, msg.loadPoi, msg.loadRoad, msg.loadBuilding, msg.loadPeak, msg.loadHouse,
-				msg.excludePlaceClasses, msg.excludePoiClasses, msg.excludeRoadClasses, msg.excludeRoadStructs, msg.hidePeakKind, msg.hideRiverKind);
+				msg.excludePlaceClasses, msg.excludePoiClasses, msg.excludeRoadClasses, msg.excludeRoadStructs, msg.hidePeakKind, msg.hideRiverKind, msg.buildingSource, msg.loadBoundary, msg.boundaryRect);
 		} catch (err) {
 			self.postMessage({ type: 'error', message: String(err) });
 		}

@@ -18,13 +18,57 @@
 // 서빙될 때만 유효 — 나중에 그렇게 배포하면 다시 상대경로로 되돌릴 것).
 // 호스트는 **공인 주소**를 쓴다. 내부 192.168.1.172 는 외부/타 네트워크에서 안 잡힌다.
 // 같은 호스트를 쓰는 곳이 셋: 여기, vector-tile-sw.js 의 PBF_URL, index.html 의 래스터 setWmts.
-const POI_PBF_URL = (self.location.origin + "/__xdpbf__") + "/data/v3/{z}/{x}/{y}.pbf";	// 접속 프로토콜 따라가기(render.js PBF_URL 주석)
-const POI_PBF_URL_ALT = (self.location.origin + "/__xdpbf__") + "/data/v3/{z}/{x}/{y}.pbf";	// 맞은편 폴백 — 기본이 죽어 있으면 래치(vector-tile-render.js 주석)
+// iyeti78_260928 타일 데이터 버전(캐시버스터). **pbf-cache.js 의 TILE_DATA_VER 와 같은 값을 유지할 것** —
+// 여기는 클래식 스크립트라 import 를 못 써서 거울로 둔다(오리진 상수도 같은 이유로 중복돼 있다).
+const POI_PBF_QUERY = "?v=260928kr2";
+// iyeti78_260930 **접속 주소로 타일서버를 고른다**(실기 "localhost 로 접속하면 218, 192 나 외부에서
+// 접속하면 3dmap.egiscloud.com" → 주소 정정 "https://map.egisos.com/mbtiles/data/openmaptiles/…"). 판정식은 index.html · overlay.js · vector-tile-render.js 세 곳이
+// **같아야 한다**(클래식 스크립트·모듈·워커라 서로 import 를 못 해 거울로 둔다 — 한 곳만 고치면 벡터지도와
+// POI·압출이 서로 다른 서버를 본다). 원격은 https 정식 인증서라 218 의 http/https 폴백은 쓰지 않는다.
+const POI_TILE_LOCAL = /^(localhost|127\.0\.0\.1|\[?::1\]?)$/.test(location.hostname);
+// 원격 = map.egisos.com 의 tileserver-gl(/mbtiles 접두사 아래). 데이터 id 가 "v3" 가 아니라 "openmaptiles"다(스키마는 같은 OpenMapTiles 3.16.0, z0~14 — 2026-09-30 확인). 래스터 스타일은 basic-preview 가 없어 osm-basic.
+// XDViewer: 타일 서버가 Origin 붙은 요청에 403을 주므로 앱의 로컬 서버(/__xdpbf__)로 중계한다
+// (vector-tile-render.js 의 TILE_ORIGIN 과 같은 이유 — 셋이 같아야 한다는 위 주석의 그 자리).
+const POI_PBF_URL = location.origin + "/__xdpbf__/data/v3/{z}/{x}/{y}.pbf";
+const POI_PBF_URL_ALT = null;	// 중계 하나뿐이라 맞은편 오리진이 없다
 let poiPbfUseAlt = false;
 window.setPoiPbfAlt = function (alt) {	// 부팅 프로브(index.html)가 오리진 확정 시 호출 — 메인 폴백 + 워커에 전달
 	poiPbfUseAlt = !!alt;
 	try { for (const w of poiWorkerAll()) { w.postMessage({ type: "pbfOrigin", alt: !!alt }); } } catch (e) {}
 };
+// GlobalBuildingAtlas(TUM) 압출 건물 소스(2026-09-30) — v3 통합타일의 "building"(단수, 153건/타일)을
+// **교체**한다(같은 자리에 두 소스를 겹쳐 그리면 Z-파이팅). 레이어명은 복수 **"buildings"**,
+// 밀도 22배(같은 타일 153→3,369), height 필드는 이미 미터 소수 1자리라 buildingHeight() 는 무수정.
+// 업스트림 실측: http://192.168.1.12:8080/data/world_buildings_h1/{z}/{x}/{y}.pbf
+// (CORS Access-Control-Allow-Origin:* 확인됨 — 개발 http 는 직결도 가능하지만) **동일 오리진
+// 상대경로 하나로 통일한다**(배포 진단 결과, coordinator 지시) — HTTPS 배포 페이지에서 그 http
+// 를 직접 부르면 CORS 이전에 **혼합 콘텐츠**로 막힌다(POI_PBF_URL 의 location.protocol 분기는
+// 두 오리진이 각각 자기 프로토콜을 갖는 경우에만 성립 — 고정 http 단일 업스트림엔 안 맞는다).
+// dev(serve.py 정적+프록시)와 배포(Caddy → 같은 serve.py --proxy-only 사이드카)가 **같은 경로
+// `/gba/{z}/{x}/{y}.pbf`** 를 그 업스트림으로 중계한다(serve.py 주석, Caddyfile 은 별도 담당자).
+// **`/data/*` 는 쓰지 않는다** — 배포 Caddyfile 이 그 접두사를 이미 planet.mbtiles 타일서버에
+// 물려 놨다(같은 이름을 쓰면 한쪽이 가려진다).
+const GBA_PBF_URL = "/gba/{z}/{x}/{y}.pbf";
+// iyeti78_260930 **교체가 아니라 고르기**(실기 "3D 건물에 버튼을 하나 추가해서 GBA 를 연결해서 볼 수 있게").
+// "osm" = v3 "building"(z14, 「압출」 카드) / "gba" = 위 GBA(z15, 「GBA」 카드). 둘을 겹쳐 그리지는 않는다(Z-파이팅).
+// GBA 는 z15 까지 있고 별도 레이어라 v3 의 z14 와 묶일 이유가 없다(실기 "15레벨이 가능한 이유는 어차피 다른 레이어").
+const GBA_ZOOM = 15;
+let bldMoreTimer = null;		// 워커 "bldMore"(예산 소진으로 보류) 디바운스 — 이어 받기 요청을 한 번으로 모은다
+const GBA_MAX_TILES = 100;		// GBA 타일 상한 — 건물 시야 4,000m 반경을 z15 로 덮는 장수(워커 buildingSourceFor 주석)
+let BUILDING_SOURCE = "osm";
+function setBuildingSource(src) {
+	src = (src === "gba") ? "gba" : "osm";
+	if (src === BUILDING_SOURCE) { return; }
+	BUILDING_SOURCE = src;
+	// 이미 세운 건물은 다른 소스라 섞이면 안 된다 — 건물까지 전부 비우고 다시 만든다(clearPoi(false) 가
+	// 워커의 dedupe·타일 완료표시도 비운다). **꺼져 있어도 비운다** — 「없음」은 레이어를 감추기만 해서
+	// 압출 → 없음 → GBA 로 가면 감춰 둔 OSM 건물이 GBA 와 같이 다시 켜진다.
+	if (GLOBAL.buildingLayer != null) { clearPoi(false); poi_map(); }
+}
+// 소스 라이선스 필터(배포 전 결정 대기, 자리만 만든다) — 기본은 끔(전부 표시). URL에 ?bldgsrc=odbl
+// 이면 ODbL 소스(osm/ms)만 남기고 CC BY-NC(ours/ours2/clsm/google)는 뺀다.
+const BUILDING_SRC_ODBL = ["osm", "ms"];
+const buildingSrcOdblOnly = (new URLSearchParams(location.search).get("bldgsrc") === "odbl");
 // 건물번호(housenumber) — 완전히 내려갔을 때만(2026-08-31 "완전히 내려갔을때 건물호수도").
 // z14 벡터타일의 housenumber 레이어(강남 실측 984개/타일). AGL 이 HN_MAX_ALT 아래일 때만
 // 생성하고(카메라 종속 사유 → 워커 deferred — 내려오면 재파싱), far 는 HN_FAR 로 짧게.
@@ -326,7 +370,7 @@ const POI_FETCH_ZOOMS = [10,11,12,13,14];
 const PEAK_FETCH_ZOOMS = [7, 10, 12];
 // 산 라벨 색. 지명 등급색(금·주황·흰·하늘)과 섞이지 않게 **갈색 계열**로 갈랐다.
 // 위성/야간(밝은 글자) = 연한 흙색, 밝은 벡터지도(진한 글자) = 진한 갈색 — 지명·도로명과 같은 짝 규칙.
-// ── 강 이름(waterway) — 산과 같은 칩(「산/강」), 같은 레이어 ───────────────
+// ── 강 이름(waterway) — 산과 같은 칩(「자연」), 같은 레이어 ───────────────
 // 실측(2026-08-24, 한강 하구·낙동강 중류 컬럼): **줌마다 나오는 강이 다르다.**
 //   z4  river 9개인데 **이름이 전부 없음** → 쓸 수 없다
 //   z6  압록강·낙동강·대동강(큰 강만)   z8  북한강      z9  지천까지 25~30개(왕숙천·양재천·금호강)
@@ -341,10 +385,32 @@ const RIVER_COLOR = [150, 205, 235];
 const RIVER_COLOR_DARK = [22, 84, 130];
 // 중복 제거 격자(도). 굵게 잡는 이유는 overlay-worker.js 의 id 생성 주석 참고(줌 간 좌표 양자화 오차).
 const PEAK_GRID = 0.02;			// ≈ 2.2km
+// iyeti78_260928 **바다 이름의 외국어 표기 override**(실기 "日本海 / 동해라고 되어 있는데
+// 한자로도 東海로 바꾸자"). 병기(2행) 모드에서 2행에 원본 `name:ja`/`name:zh` 가 그대로 나오는데,
+// 동해는 OSM 원본이 「日本海」다. 우리 지도의 표기 정책은 한국 관례를 따른다.
+// **원본 데이터를 고치는 것이 아니라 표시만 바꾼다** — 키는 `name:ko`(1행에 쓰는 값)다.
+// 여기 없는 이름은 종전대로 원본을 그대로 쓴다.
+const WATER_NAME_FOREIGN = {
+	"동해": { ja: "東海", zh: "東海" },
+};
+
 // ── 자연지물 이름 확장(2026-09-01): 호수·만(water_name) + 공원·보호구역(park 의 name) ──
-// 같은 칩(「산/강」)이 켠다. 줌은 실측 census(z8·11·14 존재) — z14 는 이미 받는 타일이라 추가 fetch 최소.
-const WATERNAME_FETCH_ZOOMS = [8, 11];
-const WATERNAME_CLASS_FAR = { lake: 40000, bay: 30000 };	// 물색(RIVER_COLOR)을 그대로 쓴다
+// 같은 칩(「자연」)이 켠다. 줌은 실측 census(z8·11·14 존재) — z14 는 이미 받는 타일이라 추가 fetch 최소.
+// iyeti78_260928 **바다 이름을 추가한다**(실기 "지명에 바다 이름도 나와야 하는 거 아닐까").
+// 종전에는 표에 lake/bay 만 있었고, water_name 핸들러가 `far == null` 이면 그냥 건너뛰어
+// **sea 가 통째로 버려지고 있었다** — 데이터가 없어서가 아니다.
+// 실측(타일서버 /data/v3, 한반도 주변 + 전세계 표본): class 분포는
+//   sea 122건(z0~11) · lake 100(z4~8) · bay 83(z1~6) · strait 16(z4~9)
+// 한반도 3면이 모두 있다(name:ko 포함):
+//   동해   z2~10  @134.49,39.74    황해 z2~10 @123.99,36.00
+//   남해   z8~11  @128.06,34.13    동중국해 z2~7 @125.00,29.00
+// **줌을 하나 내렸다**: 동해·황해는 z8 에 있지만 남해는 z8~11, 대양(북태평양·지중해 등)은 z2~4 에만
+// 있다. z4 를 더해 지구본 화면에서도 바다 이름이 뜨게 한다(place 도 z4 부터 받으므로 새 줌이 아니다).
+const WATERNAME_FETCH_ZOOMS = [4, 8, 11];
+// far: 바다는 지명으로 치면 대륙(4,000,000)과 광역권(1,500,000) 사이 규모다. 2,000,000 이면
+// 지구본에서 보이고 도시 줌에서는 사라진다. strait(해협)은 실측 대부분이 일본 연안의 아주 작은
+// 물목(「牛窓瀬戸」류 16건)이라 가까이서만 — 그래서 bay 보다도 짧게 준다.
+const WATERNAME_CLASS_FAR = { sea: 2000000, lake: 40000, bay: 30000, strait: 20000 };	// 물색(RIVER_COLOR)을 그대로 쓴다
 const PARK_FETCH_ZOOMS = [8, 11];
 const PARK_CLASS_FAR = { national_park: 150000, nature_reserve: 40000, protected_area: 40000 };
 const PARK_COLOR = [170, 216, 170];		// 위성(밝은 글자) — 연녹
@@ -551,7 +617,7 @@ window.setTransitLabelMode = function (on) {
 
 	// 워커에 알리고 **다시 굽는다** — far 가 라벨에 박혀 있어 재생성해야 반영된다.
 	// **retile 이 반드시 필요하다**: tileDone 이 "다 봤음"으로 굳어 있으면 우선권을 줘도
-	// 그 타일을 다시 안 판다(산/강 칩과 같은 함정 — 실측: 출구가 13개 그대로였다).
+	// 그 타일을 다시 안 판다(자연 칩과 같은 함정 — 실측: 출구가 13개 그대로였다).
 	try {
 		// **두 워커 모두에 방송한다** — transit(대중교통 우대)는 primary 의 poi_ 역 배지(emph·색)와
 		// secondary 의 ex_(출입구)/emitTransitExits 게이트가 같이 본다. 하나만 받으면 역 배지는
@@ -896,7 +962,16 @@ const ROADNAME_MIN_FRAC = 0.12;		// 도로선이 타일 extent의 이 비율보�
 // 엔진 폴리곤(ELT_POLYHEDRON)이라 모든 베이스맵 모드에서 지형 위에 뜬다. 근거리에서만 로드(밀집 z14 폭주 방지).
 const BUILDING_FLOOR_HEIGHT = 3;	// 높이값 없을 때 층수 × 이 값(m)로 추정
 const BUILDING_DEFAULT_HEIGHT = 6;	// 높이·층수 둘 다 없을 때 최종 기본 높이(m)
-const BUILDING_MAX = 1000;			// area 요청당 건물 수 상한(성능 기본값 하향: 12000→1000, 대량 생성/드로우콜 억제. 데이터 많으면 올릴 것)
+// GBA 전환(2026-09-30) 실측: 광화문·강남권 z14 타일 15장(3×5) 합계 **40,809 건물**(타일당 평균
+// 2,721, 최다 6,368) — v3 대비 22배. 1000 그대로면 밀집 구역 하나에서 예산이 바닥나 화면 절반이
+// 빈다. MAX_TILES_PER_ZOOM(14장) 전부가 최다 밀집 타일이면 이론상 9만에 달하지만, 실측 도심
+// 평균(2,721/타일) 기준 3~4장 분량(약 1만)이면 화면을 채우고, 그 이상은 Impostor LOD(임포스터
+// 페이지당 10,130채, 데스크톱 4페이지 = 40,520)가 원거리를 흡수하므로 메시 예산은 근경 위주로만
+// 넉넉하면 된다. **8000 으로 올린다**(1000→8000, 8배) — 드로우콜·정점은 그만큼 늘므로, 저사양
+// 실기에서 버벅이면 이 값부터 낮출 것(임포스터 흡수율은 XD_ImpostorStats 로 확인).
+// **소스별로 둔다**(2026-09-30 소스 선택) — v3(OSM) 는 옛 값 1000 그대로, GBA 만 8000.
+const BUILDING_MAX = 1000;			// area 요청당 건물 수 상한 — OSM(v3). 대량 생성/드로우콜 억제
+const BUILDING_MAX_GBA = 8000;		// 같은 상한 — GBA(밀도 22배, 위 실측)
 const BUILDING_MAX_SPAN = 600;		// footprint 한 변이 이보다 크면 스킵(비정상 초대형 폴리곤 아티팩트 제거, m)
 const BUILDING_SINK = 10;			// 바닥을 최저 지형고도에서 이만큼 더 내려 묻는다(DEM 오차로 떠보이는 것 방지). 높이는 그만큼 더 올림.
 // **경사면 대응.** 바닥을 footprint **중심 한 점**으로 잡던 시절, 비탈의 건물은 산 쪽 벽이 지형에
@@ -1044,10 +1119,10 @@ let placeChipOff = new Set();
 let poiChipOff = new Set(["food", "shop"]);
 let roadClassChipOff = new Set();
 let roadStructChipOff = new Set();
-// 산/강은 class 필터가 아니라 **kind 자체**를 끈다(mountain_peak/waterway 는 class 축이 없어 이쪽이
+// 자연은 class 필터가 아니라 **kind 자체**를 끈다(mountain_peak/waterway 는 class 축이 없어 이쪽이
 // 더 단순하다). river 는 waterway(강)+water_name(호수·만) 둘 다 묶는다 — 둘 다 RIVER_COLOR 를
 // 그대로 쓰는 "물 이름"이라서다(overlay-worker.js "물색(RIVER_COLOR)을 그대로 쓴다" 주석 참고).
-// park(공원 이름, PARK_COLOR)는 범례에 칩이 없어 산/강 마스터에만 종속 — 여기 안 넣는다.
+// park(공원 이름, PARK_COLOR)는 범례에 칩이 없어 자연 마스터에만 종속 — 여기 안 넣는다.
 let peakGroupOff = { peak: false, river: false };
 
 // 그룹 표 + 꺼진 키 집합 → 실제 class 문자열 배열(워커로 보낼 것). 단일 진실은 위 그룹 표들.
@@ -1255,6 +1330,13 @@ window.POI_MOVE_LABEL_COUNTS = function () {
 // 범례 칩(2026-09-08) 검증용 — **분류별** 살아있는 라벨 수(cls/struct 기준). POI_LOG 는 워커 전용
 // 상수라 메인에서 못 쓰므로(overlay.js 에서 참조하면 ReferenceError), 계측은 이 훅으로 노출한다.
 // verify 가 "그 분류만 0, 다른 분류는 불변"을 픽셀이 아니라 카운터로 확인할 때 쓴다.
+// iyeti78_260929 살아 있는 공항 라벨 목록 — 군용 비행장 제외(overlay-worker.js aerodrome_label
+// 블록)가 실제로 먹는지 재려면 이름을 봐야 한다. LEGEND_CHIP_STATS 는 aero_ 를 세지 않는다.
+window.AERO_STATS = function () {
+	let names = [];
+	for (let [id] of poiLive) { if (id.startsWith("aero_")) { names.push(id.slice(5)); } }
+	return names.sort();
+};
 window.LEGEND_CHIP_STATS = function () {
 	let c = { place: {}, poi: {}, roadCls: {}, roadStruct: {}, peak: 0, river: 0, water: 0, hn: 0 };
 	for (let [id, e] of poiLive) {
@@ -1365,10 +1447,14 @@ function fetchTileOnce(zoom, tx, ty) {
 		return Promise.resolve(null);
 	}
 	fetchedTileKeys.add(key);
-	let sub = u => u.replace("{z}", zoom).replace("{x}", tx).replace("{y}", ty);
-	return fetch(sub(poiPbfUseAlt ? POI_PBF_URL_ALT : POI_PBF_URL))
+	// iyeti78_260928 데이터 버전 캐시버스터. **overlay.js 는 클래식 스크립트라 pbf-cache.js 를
+	// import 할 수 없어 값을 거울로 둔다** — 바꿀 때 pbf-cache.js 의 TILE_DATA_VER 와 **같이** 고칠 것
+	// (오리진 상수를 vector-tile-render.js 와 중복해 두는 것과 같은 규칙).
+	let sub = u => u.replace("{z}", zoom).replace("{x}", tx).replace("{y}", ty) + POI_PBF_QUERY;
+	// ALT 는 218(로컬 접속)에만 있다 — 3dmap(원격 접속)이면 null 이라 재시도 없이 끝낸다(iyeti78_260930).
+	return fetch(sub((poiPbfUseAlt && POI_PBF_URL_ALT) ? POI_PBF_URL_ALT : POI_PBF_URL))
 		.then(res => res.ok ? res.arrayBuffer() : null)
-		.catch(() => fetch(sub(poiPbfUseAlt ? POI_PBF_URL : POI_PBF_URL_ALT))	// 맞은편 오리진 재시도(성공하면 래치)
+		.catch(() => POI_PBF_URL_ALT == null ? null : fetch(sub(poiPbfUseAlt ? POI_PBF_URL : POI_PBF_URL_ALT))	// 맞은편 오리진 재시도(성공하면 래치)
 			.then(res => { if (res.ok) { poiPbfUseAlt = !poiPbfUseAlt; return res.arrayBuffer(); } return null; })
 			.catch(() => null))
 		.then(buf => {
@@ -2380,6 +2466,127 @@ function setPeakVisible(v) {
 	}
 }
 
+// ── 행정경계선 (iyeti78_260930) ─────────────────────────────────────────────────────────
+// 실기 "osm 에 행정경계구역이 있는데 라인으로 처리해서 뿌려줄 수 있을까? 체크박스를 둬서". 워커가 v3 pbf 의
+// boundary 레이어를 등급별 선 묶음으로 보내고(overlay-worker.js processBoundaryTile), 여기서 **타일×등급마다
+// 선 객체 하나(멀티파트)**로 만든다. 기본은 꺼짐.
+//
+// **지형에 붙이는 방법 — 꼭짓점마다 지형 높이 + 띄움.** 세 가지를 같은 화면(부산 양산 9km·틸트 40°)에서 비교했다:
+//   ① setUnionMode(true)(지형 결합)   — live-earth.js ③ 주석: 객체마다 매 프레임 wasm↔JS 왕복으로 버벅였다
+//   ② setRenderToTexture(true)만     — 평지 일부만 나오고 산지에서 사라졌다
+//   ③ RTT + setInstancedRender(true) — 멀티파트 사이를 엉뚱한 직선으로 이었다(지면 밀착 배치가 파트 구분 없음)
+//   ④ **지금**: 일반 선 + getTerrHeightFast + 띄움 — 능선을 따라 끊김 없이 그려졌다.
+// 띄움은 고도에 비례한다(가까이선 몇 m, 우주에선 수 km) — 지형 LOD 가 거칠 때 선이 산 속으로 파묻히지 않게.
+// 높이는 **만들 때 한 번** 잰다. 고도를 크게 바꾸면 경계 줌이 바뀌어 다시 만들어지므로 그때 갱신된다.
+let showBoundary = false;
+const boundaryLevelOff = new Set();		// 칩으로 끈 등급(2/4/6/7/8/10)
+const BOUNDARY_STYLE = {				// 칩 색 = 지명 칩 색(index.html 행정경계 범례, 실기 "지명이랑 똑같이")
+	2: { w: 3.0, c: [255, 255, 255, 255] },		// 국가 — 지명 국가색(#ffffff)
+	4: { w: 2.4, c: [255, 255, 171, 102] },		// 시도 — #ffab66
+	6: { w: 1.8, c: [255, 255, 255, 255] },		// 시(시군구) — #ffffff
+	7: { w: 1.5, c: [255, 255, 255, 255] },		// 시(일반구, 수원 장안구 등) — 같은 칩
+	8: { w: 1.4, c: [255, 191, 224, 255] },		// 읍면(읍·면·동이 한 등급) — #bfe0ff
+	10: { w: 1.1, c: [255, 143, 208, 255] },	// 동(법정동·리, 일부 지역) — #8fd0ff
+};
+const boundaryObjs = new Map();			// "z/x/y|level" → { obj, zoom }
+const BOUNDARY_OBJ_MAX = 320;			// 넘치면 오래된 것부터 걷는다(타일×등급 단위)
+let boundaryZoomNow = -1, boundaryZoomTimer = null;
+// 띄움(고도 비례·최소 m)·굵기 배율. **최소 3m 로는 저고도에서 선이 지형 속에 묻혔다**(실기 "안 보이는데" —
+// 남천삼익비치 307m: 선 24개를 만들었는데 화면엔 1개). 잰 높이(getTerrHeightFast)와 실제 렌더된 지형 면이 몇 m
+// 어긋난다. 15m 로 올리니 읍면동선이 화면을 가로질러 나왔다. 굵기·불투명도도 도심 위성영상 위에서 약해 올렸다.
+let BOUNDARY_LIFT_K = 0.003, BOUNDARY_LIFT_MIN = 15, BOUNDARY_WIDTH_MUL = 1.6;
+function ensureBoundaryLayer() {
+	if (GLOBAL.boundaryLayer != null) { return GLOBAL.boundaryLayer; }
+	try {
+		let ll = new Module.JSLayerList(true);
+		let l = null;
+		try { l = ll.createLayer("bnd_layer", Module.ELT_3DLINE); } catch (e) {}
+		if (l == null) { l = ll.nameAtLayer("bnd_layer"); }
+		try { l.setMaxDistance(20000000); } catch (e) {}	// 국경은 우주에서도 — 줌 선택이 밀도를 조절한다
+		try { l.setSelectable(false); } catch (e) {}
+		GLOBAL.boundaryLayer = l;
+	} catch (e) { console.warn("[boundary] 레이어 생성 실패", e); }
+	return GLOBAL.boundaryLayer;
+}
+function removeBoundaryKey(k) {
+	let r = boundaryObjs.get(k);
+	if (r == null) { return; }
+	try { GLOBAL.boundaryLayer.removeAtObject(r.obj); } catch (e) {}
+	boundaryObjs.delete(k);
+}
+function clearBoundary(pred) {
+	for (let [k, r] of Array.from(boundaryObjs)) { if (!pred || pred(k, r)) { removeBoundaryKey(k); } }
+}
+function addBoundaryFromItem(it) {
+	if (!showBoundary || boundaryLevelOff.has(it.level)) { return; }
+	let layer = ensureBoundaryLayer();
+	if (layer == null) { return; }
+	let key = it.tile + "|" + it.level;
+	removeBoundaryKey(key);		// 같은 타일이 다시 오면(clear 뒤 재전송) 교체 — 중복선 방지
+	let alt = 1000;
+	try { alt = Module.getViewCamera().getLocation().altitude; } catch (e) {}
+	let lift = Math.max(BOUNDARY_LIFT_MIN, Math.min(3000, alt * BOUNDARY_LIFT_K));
+	let st = BOUNDARY_STYLE[it.level] || BOUNDARY_STYLE[8];
+	try {
+		let map = Module.getMap();
+		let arr = new Module.JSVec3Array();
+		let pc = new Module.Collection();
+		let c = it.coords, j = 0;
+		for (let n of it.parts) {
+			for (let i = 0; i < n; i++, j += 2) {
+				let h = 0;
+				try { h = map.getTerrHeightFast(c[j], c[j + 1]); } catch (e) {}
+				if (!isFinite(h)) { h = 0; }
+				arr.push(new Module.JSVector3D(c[j], c[j + 1], h + lift));
+			}
+			pc.add(n);
+		}
+		let line = Module.createLineString("bnd_" + key.replace(/[\/|]/g, "_"));
+		line.setPartCoordinates(arr, pc);
+		let ls = new Module.JSPolyLineStyle();
+		ls.setWidth(st.w * BOUNDARY_WIDTH_MUL);
+		ls.setColor(new Module.JSColor(st.c[0], st.c[1], st.c[2], st.c[3]));
+		line.setStyle(ls);
+		try { line.setUnionMode(false); } catch (e) {}
+		try { line.setSelectable(false); } catch (e) {}
+		layer.addObject(line, 0);
+		boundaryObjs.set(key, { obj: line, zoom: it.zoom });
+		while (boundaryObjs.size > BOUNDARY_OBJ_MAX) { removeBoundaryKey(boundaryObjs.keys().next().value); }
+	} catch (e) { console.warn("[boundary] 선 생성 실패", key, e); }
+}
+// 워커가 고른 줌이 바뀌면 다른 줌의 선을 걷는다 — 새 줌 선이 도착할 틈(대개 캐시라 수백 ms)을 두고 걷어 깜박임을 줄인다.
+function onBoundaryZoom(z) {
+	if (z === boundaryZoomNow) { return; }
+	boundaryZoomNow = z;
+	clearTimeout(boundaryZoomTimer);
+	boundaryZoomTimer = setTimeout(function () { clearBoundary(function (k, r) { return r.zoom !== boundaryZoomNow; }); }, 700);
+}
+function retileBoundary() {
+	for (const w of poiWorkerAll()) { w.postMessage({ type: "retileBoundary" }); }
+	poiLastPose = null;
+	updatePoiViewport();
+}
+function setBoundaryVisible(v) {
+	showBoundary = !!v;
+	if (GLOBAL.boundaryLayer != null) { try { GLOBAL.boundaryLayer.setVisible(showBoundary); } catch (e) {} }
+	if (showBoundary) { retileBoundary(); }
+}
+// 범례 칩 — 칩이 묶은 등급(data-lv="6,7")을 한꺼번에 끄고 켠다. 끌 때는 그 등급 선만 걷고, 켤 때는 워커에 다시 뽑게 한다.
+function toggleBoundaryChip(el) {
+	let lvs = String((el && el.dataset.lv) || "").split(",").filter(Boolean).map(Number);
+	if (lvs.length === 0) { return; }
+	let off = !boundaryLevelOff.has(lvs[0]);
+	for (let lv of lvs) { if (off) { boundaryLevelOff.add(lv); } else { boundaryLevelOff.delete(lv); } }
+	if (el) {
+		if (el.dataset.onColor == null) { el.dataset.onColor = el.style.color; }
+		el.style.color = off ? LEGEND_OFF_COLOR : el.dataset.onColor;
+		el.classList.toggle("lgOff", off);
+	}
+	if (off) { clearBoundary(function (k) { return lvs.indexOf(+k.split("|")[1]) >= 0; }); }
+	else if (showBoundary) { retileBoundary(); }
+}
+function boundaryLevelsOffList() { return Array.from(boundaryLevelOff).sort().join(","); }
+
 // ── 범례 칩 클릭 핸들러(2026-09-08) ──────────────────────────────────────────────────────
 // 비활성 표시: 회색(기존 마스터 체크박스 비활성 글자와 같은 톤, index.html #interface .legend
 // .lgToggle input:not(:checked)+b { color:#666d7a } 재사용 — 이미 이 패널에서 검증된 값이라
@@ -2442,7 +2649,7 @@ function toggleLegendChip(el, group, key) {
 	poiLastPose = null;
 	updatePoiViewport();
 }
-// 산/강 — class 축이 없는 **kind 단위** 토글(위 PLACE_LEGEND_GROUPS 주석 참고).
+// 자연 — class 축이 없는 **kind 단위** 토글(위 PLACE_LEGEND_GROUPS 주석 참고).
 function togglePeakChip(el, key) {	// key: "peak" | "river"
 	peakGroupOff[key] = !peakGroupOff[key];
 	setChipStyle(el, !peakGroupOff[key]);
@@ -2491,7 +2698,8 @@ function setBuildingVisible(v) {
 // index.html의 setBaseMap이 호출한다.
 // mode: 하위호환 boolean(true=벡터 dark / false=기본지도 light) 또는 테마 문자열(labelTheme 주석 참고).
 // 벡터 스타일 드롭다운이 스타일마다 어울리는 테마를 넘긴다(index.html VECTOR_STYLES.label).
-// XDViewer: 현재 라벨 테마를 밖에서 확인할 수 있게(디버그·UI 동기화용)
+// XDViewer: 지금 라벨 테마를 콘솔에서 확인하는 수단(위성·어두운 지도 = 밝은 글자+테두리,
+// 밝은 지도 = 진한 글자+테두리 없음 — 어느 쪽이 적용됐는지 눈으로 구분하기 어려워 노출해 둔다).
 window.getLabelTheme = function () { return { theme: labelTheme, dark: labelDark, outline: labelOutlineWidth }; };
 function setLabelMode(mode) {
 	let theme = (mode === true) ? "dark" : (mode === false) ? "light" : mode;
@@ -2733,6 +2941,13 @@ function spawnPoiWorker(role) {
 			// 그 배치 전체를 한 프레임에 동기 처리하다 프레임이 크게 멈추므로, 그 배치만 몇 프레임에
 			// 나눠 만든다 — 타일 간 우선순위/큐는 두지 않는다(오직 "너무 큰 배치 하나"만 쪼갬).
 			createLabelItems(msg.items);
+		} else if (msg.type === "boundaryZoom") {
+			onBoundaryZoom(msg.zoom);
+		} else if (msg.type === "bldMore") {
+			// iyeti78_260930 워커가 건물 예산을 다 써서 남은 타일을 보류했다 — 카메라가 멈춰 있어도 다음 area 를
+			// 한 번 더 보낸다(포즈 게이트를 풀어서). 타일마다 오므로 짧게 모아 한 번만 부른다.
+			clearTimeout(bldMoreTimer);
+			bldMoreTimer = setTimeout(function () { poiLastPose = null; updatePoiViewport(); }, 600);
 		} else if (msg.type === "labelopt-ack") {
 			// 워커가 라벨 옵션을 실제로 받았다는 확인(디버그용). 값 자체는 여기서 쓰지 않는다 —
 			// 옵션이 늦게 도착하면 첫 타일이 기본값으로 구워지는 사고가 있어 남겨 둔 신호다.
@@ -2773,7 +2988,7 @@ function spawnPoiWorker(role) {
 			PLACE_TEXT_COLOR, PLACE_TEXT_COLOR_DARK, POI_TEXT_COLOR_DARK, LABEL_SOLID_FILL, LABEL_SHADE_LIFT, LABEL_SHADE_DROP, LABEL_SHADE_LIFT_DARK, LABEL_SHADE_DROP_DARK,
 			PLACE_RANK, PLACE_RANK_DEFAULT, PLACE_CELL_ALT_RATIO, PLACE_CELL_MIN, PLACE_CELL_MAX, PLACE_RANK_SPAN,
 			PEAK_FETCH_ZOOMS, PEAK_COLOR, PEAK_COLOR_DARK, PEAK_GRID,
-			WATERNAME_FETCH_ZOOMS, WATERNAME_CLASS_FAR, PARK_FETCH_ZOOMS, PARK_CLASS_FAR, PARK_COLOR, PARK_COLOR_DARK, AERO_FETCH_ZOOMS, AERO_FAR,
+			WATERNAME_FETCH_ZOOMS, WATERNAME_CLASS_FAR, WATER_NAME_FOREIGN, PARK_FETCH_ZOOMS, PARK_CLASS_FAR, PARK_COLOR, PARK_COLOR_DARK, AERO_FETCH_ZOOMS, AERO_FAR,
 			RIVER_FETCH_ZOOMS, RIVER_CLASS_FAR, RIVER_COLOR, RIVER_COLOR_DARK,
 			ROADNAME_MIN_FRAC,	// 도로 비트맵은 메인에서 굽는다 → 도로 글자 크기 상수는 워커가 안 씀
 				ROAD_FETCH_ZOOMS, ROAD_CLASS_FAR, ROAD_CLASS_COLOR, ROAD_DEFAULT_COLOR, ROAD_GIL_FAR, ROAD_GIL_RE,
@@ -2781,7 +2996,8 @@ function spawnPoiWorker(role) {
 				// RegExp는 구조화 복제 대상이라 그대로 워커로 넘어간다(패턴 정의를 여기 한 곳에 유지).
 				ROAD_STRUCT_PATTERNS, ROAD_STRUCT_COLOR,
 				ROAD_CLASS_COLOR_DARK, ROAD_STRUCT_COLOR_DARK, ROAD_DEFAULT_COLOR_DARK, ROAD_MONO_COLOR,
-				BUILDING_FLOOR_HEIGHT, BUILDING_DEFAULT_HEIGHT, BUILDING_MAX, BUILDING_MAX_SPAN,
+				BUILDING_FLOOR_HEIGHT, BUILDING_DEFAULT_HEIGHT, BUILDING_MAX, BUILDING_MAX_GBA, BUILDING_MAX_SPAN,
+				GBA_PBF_URL, GBA_ZOOM, GBA_MAX_TILES, BUILDING_SRC_ODBL, BUILDING_SRC_ODBL_ONLY: buildingSrcOdblOnly,	// GBA 건물 소스(2026-09-30, 위 주석)
 				POI_PBF_URL, POI_PBF_URL_ALT, PBF_USE_ALT: poiPbfUseAlt, HN_FAR, HN_MAX_ALT, ROAD_REPEAT, ROAD_REPEAT_FAR, SHIELD_COLORS, SHIELD_FAR, SHIELD_GAP_MAX, SHIELD_GAP_K, SHIELD_GAP_MIN, PLACE_FETCH_ZOOMS, POI_FETCH_ZOOM, POI_FETCH_ZOOMS, MAX_TILES_PER_ZOOM	// 타일 fetch/선택도 워커에서
 		};
 		let transfer = fontBuf ? [fontBuf] : [];	// 시스템 서체면 넘길 버퍼가 없다
@@ -2802,6 +3018,7 @@ const LABEL_CHUNK_SIZE = SANDBOX_LOW_SPEC ? 40 : 150;	// 프레임당 라벨 업
 								// "POI 가 늦게 나온다") — 건물이 배치로 넘어가 항목당 비용이 줄어
 								// 프레임 여유가 생겼다. 이동 중 버벅이면 40 으로 낮출 것.
 function createLabelItem(it) {
+	if (it.boundary) { addBoundaryFromItem(it); return; }	// 행정경계선(워커 processBoundaryTile)
 	if (it.road) { addRoadFromItem(it); }			// 도로명(워커/폴백 공통)
 	else if (it.building) { addBuildingFromItem(it); }	// 3D 건물(압출 폴리곤) — 항목당 비용이 가장 큼
 	else { addBuiltLabel(it); }				// 워커 경로(place/poi, 비트맵 완성 상태)
@@ -2849,7 +3066,7 @@ function pickLabelLayer(item) {
 	if (item.id.startsWith("hn_")) { return GLOBAL.hnLayer || GLOBAL.poiLayer; }	// 전용 레이어(declutter 제외)
 	if (item.id.startsWith("ex_")) { return GLOBAL.exLayer || GLOBAL.poiLayer; }	// 지하철 출입구 — 같은 이유로 전용
 	if (item.id.startsWith("poi_")) { return GLOBAL.poiLayer; }
-	if (item.id.startsWith("peak_") || item.id.startsWith("river_")) { return GLOBAL.peakLayer; }	// 산/강 공용 레이어
+	if (item.id.startsWith("peak_") || item.id.startsWith("river_")) { return GLOBAL.peakLayer; }	// 자연 공용 레이어
 	return GLOBAL.placeLayer;
 }
 
@@ -3815,6 +4032,10 @@ function updatePoiViewport() {
 			// 교집합이 비면(지형이 카메라 주변에 아직 없다) 상한 사각형으로 폴백 — 빈 화면보다 낫다.
 			if (buildingFilterRect.minx >= buildingFilterRect.maxx
 				|| buildingFilterRect.miny >= buildingFilterRect.maxy) { buildingFilterRect = capRect; }
+			// iyeti78_260930 **GBA 는 지형과 무관하게 카메라 둘레 건물 시야 반경을 통째로 받는다**(실기 "GBA 건물만
+			// 15레벨이라서 좀 더 넓게"). 레이어 컬 거리(setMaxDistance)도 BUILDING_FAR 라 그 밖은 어차피 안 그린다.
+			// 워커는 이 사각형으로 z15 타일을 고르고, GBA_MAX_TILES 를 넘으면 가까운 것부터 자른다.
+			if (BUILDING_SOURCE === "gba") { buildingFilterRect = mkRect(BUILDING_FAR); }
 		}
 
 		// 레이어 전체 최대거리(3D). 고도보다 항상 크게 둬서(가까운 라벨이 사라지지 않게) 대략적 상한만.
@@ -3832,7 +4053,7 @@ function updatePoiViewport() {
 		// 않는다** — 지형이 준비되면 다음 틱에 나간다(카메라 범위로 앞당기는 것은 계측이 반박했다,
 		// 위 POI_EARLY_RECT 주석). houseActive() 도 포함 — 건물번호만 켜고 나머지를 다 끈 조합에서도 area 요청이 나가야 한다.
 		let houseNow = houseActive();
-		if (rect != null && (showPlace || showPoi || showRoad || loadBuilding || showPeak || houseNow)) {
+		if (rect != null && (showPlace || showPoi || showRoad || loadBuilding || showPeak || houseNow || showBoundary)) {
 			// 범례 칩(2026-09-08) — 꺼진 그룹을 실제 class 문자열 배열로 펼쳐 보낸다(단일 진실은
 			// PLACE_LEGEND_GROUPS 등, overlay.js 위쪽). 워커는 이 배열을 Set 으로만 조회한다.
 			let excludePlaceClasses = expandExcluded(PLACE_LEGEND_GROUPS, placeChipOff);
@@ -3847,7 +4068,7 @@ function updatePoiViewport() {
 				// 곱해, 눕힐수록 지평선 방향 라벨의 **생성 자체**를 줄인다(화면공간 겹침은
 				// 엔진 declutter 가 담당 — 이쪽은 파싱·비트맵·업로드 부하 절감용).
 				let roadCenter = { lon: loc.longitude, lat: loc.latitude };
-				poiWorker.postMessage({ type: "area", rect: rect, poiFilter: poiFilterRect, placeCenter: placeCenter, camAlt: aglAlt, tilt: tiltNow, roadCenter: roadCenter, buildingFilter: buildingFilterRect, loadPlace: showPlace, loadPoi: showPoi, loadRoad: showRoad, loadBuilding: loadBuilding, loadPeak: showPeak, loadHouse: houseNow,
+				poiWorker.postMessage({ type: "area", rect: rect, poiFilter: poiFilterRect, placeCenter: placeCenter, camAlt: aglAlt, tilt: tiltNow, roadCenter: roadCenter, buildingFilter: buildingFilterRect, loadPlace: showPlace, loadPoi: showPoi, loadRoad: showRoad, loadBuilding: loadBuilding, buildingSource: BUILDING_SOURCE, loadBoundary: showBoundary, boundaryRect: showBoundary ? mkRect(Math.max(3000, Math.min(4000000, aglAlt * 2))) : null, loadPeak: showPeak, loadHouse: houseNow,
 					excludePlaceClasses: excludePlaceClasses, excludePoiClasses: excludePoiClasses, excludeRoadClasses: excludeRoadClasses, excludeRoadStructs: excludeRoadStructs, hidePeakKind: hidePeakKind, hideRiverKind: hideRiverKind });
 				// **워커 B(secondary)** — hn_/ex_/cy_ 전담(POI_WORKER_SPLIT 주석 참고). loadHouse 가
 				// housenumber pseudo-kind 게이트다(houseActive() — 지명 마스터 AND 건물번호 칩).
@@ -3857,7 +4078,7 @@ function updatePoiViewport() {
 				// 꺼서/그대로 보내 의도를 남긴다. rect/poiFilter/buildingFilter 는 secondary 가 안 쓰지만
 				// (housenumber·ex_·cy_ 는 poiFilter 를 안 본다) 무해하므로 그대로 같이 보낸다.
 				if (poiWorker2 != null && poiWorker2Ready) {
-					poiWorker2.postMessage({ type: "area", rect: rect, poiFilter: poiFilterRect, placeCenter: placeCenter, camAlt: aglAlt, tilt: tiltNow, roadCenter: roadCenter, buildingFilter: buildingFilterRect, loadPlace: false, loadPoi: false, loadRoad: false, loadBuilding: loadBuilding, loadPeak: false, loadHouse: houseNow,
+					poiWorker2.postMessage({ type: "area", rect: rect, poiFilter: poiFilterRect, placeCenter: placeCenter, camAlt: aglAlt, tilt: tiltNow, roadCenter: roadCenter, buildingFilter: buildingFilterRect, loadPlace: false, loadPoi: false, loadRoad: false, loadBuilding: loadBuilding, buildingSource: BUILDING_SOURCE, loadPeak: false, loadHouse: houseNow,
 						excludePlaceClasses: excludePlaceClasses, excludePoiClasses: excludePoiClasses, excludeRoadClasses: excludeRoadClasses, excludeRoadStructs: excludeRoadStructs, hidePeakKind: hidePeakKind, hideRiverKind: hideRiverKind });
 				}
 			} else {
@@ -3916,7 +4137,31 @@ function getRenderedTerrainBbox() {
 	if (maxZoom < 0) {
 		return null;
 	}
-	return { minx: minLon, maxx: maxLon, miny: minLat, maxy: maxLat };
+	// iyeti78_260930 **카메라 발밑 둘레를 합친다**(실기 "앞쪽 압출 건물이 안 보인다").
+	// 가장 깊은 줌이 늘 화면 앞쪽을 덮는 건 아니다 — 낮게 눕혀 보면 그 단계가 **타일 한 장(약 400m)**
+	// 뿐이고 카메라 옆에 치우쳐, 실측(부산 남천동 307m·틸트 25°)에서는 **카메라 위치조차 bbox 밖**이었다.
+	// 건물 필터가 이 bbox 라 앞쪽 아파트 단지가 통째로 빠지고, 워커는 필터 밖 건물을 보류했다가
+	// **bbox 가 바뀔 때만** 다시 보므로 멈춰 있으면 영영 안 나왔다.
+	// 얕은 줌까지 합치는 쪽은 기각했다 — 두 단계만 더 합쳐도 z14 가 54~120장으로 불어나 워커의
+	// 줌당 상한(MAX_TILES_PER_ZOOM)에 걸리고, 그러면 z14 가 통째로 스킵돼 건물·POI 가 **전부** 사라진다.
+	// 발밑 상자도 **z14 가 상한을 넘으면 넣지 않는다** — 높이 올라 멀리 보면 가장 깊은 줌이 카메라에서
+	// 멀어져, 합친 bbox 가 그 사이를 통째로 잇는다(실측 5,000m·틸트 45°: z14 6장 → 20장).
+	// 그 고도에서는 발밑이 화면에 거의 없으니 종전 bbox 가 맞다.
+	let bbox = { minx: minLon, maxx: maxLon, miny: minLat, maxy: maxLat };
+	try {
+		let loc = Module.getViewCamera().getLocation();
+		if (isFinite(loc.longitude) && isFinite(loc.latitude) && isFinite(loc.altitude)) {
+			let rM = Math.max(500, Math.min(1500, loc.altitude * 3));
+			let dLat = rM / 111320, dLon = rM / (111320 * Math.cos(loc.latitude * Math.PI / 180));
+			let ext = {
+				minx: Math.min(minLon, loc.longitude - dLon), maxx: Math.max(maxLon, loc.longitude + dLon),
+				miny: Math.min(minLat, loc.latitude - dLat), maxy: Math.max(maxLat, loc.latitude + dLat)
+			};
+			let nw = lonLatToTile(ext.minx, ext.maxy, POI_FETCH_ZOOM), se = lonLatToTile(ext.maxx, ext.miny, POI_FETCH_ZOOM);
+			if ((se.x - nw.x + 1) * (se.y - nw.y + 1) <= MAX_TILES_PER_ZOOM) { bbox = ext; }
+		}
+	} catch (e) {}
+	return bbox;
 }
 
 // 메인 스레드 폴백 (워커/OffscreenCanvas 미지원 시에만 사용). 정상 경로는 워커의 'area' 처리.
@@ -4126,15 +4371,32 @@ function poi_map() {
 				let qf = parseFloat(new URLSearchParams(location.search).get("bldgfloor"));
 				// iyeti78_260921 **세로 그라데이션이 주 신호다**(실기 "심플모드처럼 밑에서 위쪽으로 밝게").
 				// 0.88 은 폭이 31단계(224~255)뿐이라 눈에 안 띄었다. 심플모드(real3d3002)는 바닥이
-				// 0.5(128)인데 그건 흰 건물에는 너무 어둡다 — 그 사이인 0.70(179~255, 76단계)으로 간다.
-				let floor = (isFinite(qf) && qf >= 0 && qf <= 1) ? qf : 0.70;
+				// 0.5(128)인데 그건 흰 건물에는 너무 어둡다 — 그 사이인 0.70(179~255, 76단계)으로 갔었다.
+				// iyeti78_260929 **0.70 도 안 보였다**(실기 "그라데이션이 빠진 것 같다"). 값이 셰이더까지
+				// 도달하는 것은 확인했다 — 0.20 으로 주면 뚜렷하다. 폭이 좁아 안 보였을 뿐이다.
+				// 실기 지시로 **밑 0.55 / 꼭대기 0.95** 로 간다(140~242, 102단계).
+				let floor = (isFinite(qf) && qf >= 0 && qf <= 1) ? qf : 0.55;
 				if (typeof Module.XDESetExtrudeGradientFloor === "function") { Module.XDESetExtrudeGradientFloor(floor); }
+				// 꼭대기값. **여태 엔진 기본값(0.95)에 맡기고 여기서 안 걸고 있었다** — 바닥만 조절해서는
+				// 폭을 온전히 못 정한다. 이제 양 끝을 다 건다. `?bldgtop=1.0` 으로 바꿀 수 있다.
+				let qt = parseFloat(new URLSearchParams(location.search).get("bldgtop"));
+				// iyeti78_260929 **0.95 는 지붕과 안 갈렸다**(실기 "지붕과 벽의 경계가 안 보인다").
+				// 화면 픽셀 분포 실측: 지붕 255 에 210,685px, 벽 꼭대기 242 에 4,621px — 차이가 13 뿐이라
+				// 흰 건물에서는 눈에 안 띈다(셰이더는 지붕을 따로 1.0 으로 그린다 — glsl.h 의 fRoofFlag).
+				// 0.90(=230) 으로 내려 차이를 25 로 벌린다 — 실기 선택.
+				let top = (isFinite(qt) && qt >= 0 && qt <= 1) ? qt : 0.90;
+				if (typeof Module.XDESetExtrudeGradientTop === "function") { Module.XDESetExtrudeGradientTop(top); }
 				// 면 방향 음영(광원을 가장 등진 면의 밝기). 세로 그라데이션과 **조정 축이 다르다** —
 				// "위아래 차이가 부족하다"는 bldgfloor, "모서리가 안 갈린다"는 이쪽이다. `?bldgface=0.85`
 				// 면 음영은 **거들기만** 한다 — 세로 그라데이션과 같은 세기로 주면 서로 상쇄돼
 				// 위아래 차이가 흐려진다. 모서리를 가르는 최소한만 남긴다.
 				let qs2 = parseFloat(new URLSearchParams(location.search).get("bldgface"));
-				let faceShade = (isFinite(qs2) && qs2 >= 0 && qs2 <= 1) ? qs2 : 0.95;
+				// iyeti78_260930 **0.95 는 모서리가 안 보였다**(실기 "건물벽 모서리 부분이 잘 보이지 않는다").
+				// 벽은 수평 노멀이라 램버트 최댓값이 0.60 에 묶인다(광원 고도 53°) — 0.95 면 면 톤이
+				// 0.95~0.98 로 **3% 만** 움직여 인접한 두 벽이 사실상 같은 색이 된다. 노멀이 없어서가
+				// 아니라 값이 평평했던 것이다. 0.85 면 0.85~0.94 로 벌어져 모서리가 읽힌다.
+				// 세로 그라데이션과 **곱해지므로** 가장 어두운 구석은 0.55 × 0.85 = 119 다.
+				let faceShade = (isFinite(qs2) && qs2 >= 0 && qs2 <= 1) ? qs2 : 0.85;
 				if (typeof Module.XDESetExtrudeFaceShade === "function") { Module.XDESetExtrudeFaceShade(faceShade); }
 			} catch (e) {}
 		}

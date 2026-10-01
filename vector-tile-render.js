@@ -20,7 +20,7 @@ import Pbf from "./vendor/pbf.js";
 import { VectorTile } from "./vendor/vector-tile.js";
 // iyeti78_260922 원본 pbf 영속 캐시 — POI 워커(overlay-worker.js)도 같은 모듈을 import 해
 // **같은 Cache API 저장소**를 공유한다(중복 다운로드 제거).
-import { pbfCacheGet, pbfCachePut } from "./pbf-cache.js";
+import { pbfCacheGet, pbfCachePut, PBF_QUERY } from "./pbf-cache.js";
 
 // 타일 URL은 여기 없다 — 소스 pbf 는 SW(vector-tile-sw.js 의 fetchTileBuffer)가 받아서 넘겨준다.
 // 오버줌으로 여러 화면 타일이 같은 부모 pbf 를 공유하므로 중복 제거를 한곳에서 해야 한다.
@@ -588,16 +588,32 @@ function geomTypeName(t) { return t === 1 ? "Point" : (t === 2 ? "LineString" : 
 // **접속 프로토콜을 따라간다(2026-08-28, 사용자 지시).** 호스트는 218.235.89.19 고정 —
 // https 페이지 -> https:8443, http 페이지 -> http:8080 (deploy/Caddyfile 의 8080 타일 프록시).
 // 포트 하나는 한 프로토콜만 서빙할 수 있어 포트로 가른다.
-export const TILE_ORIGIN = (self.location && self.location.origin) + "/__xdpbf__";
-// XDViewer: 벡터타일은 **앱의 로컬 서버를 거쳐** 받는다.
-// 타일 서버(map.xdcloud.kr)가 `Origin` 헤더가 붙은 요청에 403을 주기 때문(실측). 메인 프로세스가
-// Origin 없이 받아 같은 출처로 돌려주므로 워커·서비스워커 모두 그대로 fetch 하면 된다.
-const TILE_ORIGIN_ALT = TILE_ORIGIN;
+// iyeti78_260930 **접속 주소로 타일서버를 고른다**(실기 "localhost 로 접속하면 218, 192 나 외부에서
+// 접속하면 3dmap.egiscloud.com" → 주소 정정 "https://map.egisos.com/mbtiles/data/openmaptiles/…"). 판정식은 index.html · overlay.js · vector-tile-render.js 세 곳이
+// **같아야 한다**(클래식 스크립트·모듈·워커라 서로 import 를 못 해 거울로 둔다 — 한 곳만 고치면 벡터지도와
+// POI·압출이 서로 다른 서버를 본다). 원격은 https 정식 인증서라 218 의 http/https 폴백은 쓰지 않는다.
+// self.location 은 SW·워커 스크립트 주소지만 호스트는 페이지와 같다(같은 오리진에서만 띄울 수 있다).
+const TILE_LOCAL = /^(localhost|127\.0\.0\.1|\[?::1\]?)$/.test((self.location && self.location.hostname) || "localhost");
+// 원격 = map.egisos.com 의 tileserver-gl(/mbtiles 접두사 아래). 데이터 id 가 "v3" 가 아니라 "openmaptiles"다(스키마는 같은 OpenMapTiles 3.16.0, z0~14 — 2026-09-30 확인). 래스터 스타일은 basic-preview 가 없어 osm-basic.
+const TILE_DATA_ID = "v3";
+// XDViewer: 타일 서버가 Origin 붙은 요청에 403을 주므로 앱의 로컬 서버(/__xdpbf__)가 대신 받아 준다.
+// 경로의 데이터 id(z/x/y 앞 부분)는 중계가 무시한다 — 중계는 끝의 z/x/y 만 읽는다.
+export const TILE_ORIGIN = ((self.location && self.location.origin) || "") + "/__xdpbf__";
+// 맞은편 오리진 — 기본 오리진이 죽어 있으면(예: http 페이지인데 서버 8080 이 아직 타일 프록시
+// 미적용 → CORS 로 전부 실패) fetchTileBuffer 가 이쪽으로 1회 재시도하고 성공하면 래치한다.
+// localhost:5501(http) 개발이 서버 갱신과 무관하게 항상 뜨게 하는 안전판.
+const TILE_ORIGIN_ALT = TILE_ORIGIN;	// XDViewer: 중계 하나뿐이라 맞은편 오리진이 없다
 let g_pbfOrigin = TILE_ORIGIN;
-export function setPbfOrigin(origin) { g_pbfOrigin = origin; }
-function fetchMaybeTimed(url) { return fetch(url); }
-export const PBF_URL = TILE_ORIGIN + "/data/v3/{z}/{x}/{y}.pbf";
 let g_originProven = false;	// 현재 오리진에서 한 번이라도 성공하면 true — 그 전에는 매달림 방지 타임아웃을 건다
+export function setPbfOrigin(origin) { g_pbfOrigin = origin; }	// 페이지 부팅 프로브가 확정한 오리진 방송(vector-tile-worker.js "pbf-origin")
+function fetchMaybeTimed(url) {
+	// 미확정 오리진이 TCP 수준에서 매달리면(방화벽 드롭 등) 폴백이 영영 안 온다 — 4초에 끊고 맞은편으로.
+	if (g_originProven || typeof AbortController === "undefined") { return fetch(url); }
+	let ac = new AbortController();
+	let t = setTimeout(() => { try { ac.abort(); } catch (e) {} }, 4000);
+	return fetch(url, { signal: ac.signal }).finally(() => clearTimeout(t));
+}
+export const PBF_URL = TILE_ORIGIN + "/data/" + TILE_DATA_ID + "/{z}/{x}/{y}.pbf";	// (참고용 — 실제 요청은 g_pbfOrigin 기준)
 // **바이트 예산(2026-08-31).** 장수 상한(48)은 z14 pbf(100~300KB)로 차면 워커당 최대 ~15MB 인데,
 // XHR 직결(8/28) 이후 렌더 워커가 각자 받아 각자 캐시하므로 풀 크기(≤4)만큼 배가된다(최대 60MB —
 // "최근 메모리가 늘었다"의 주범). 워커당 4MB 로 죄면 풀 전체 16MB, 재사용 체감은 유지된다.
@@ -617,7 +633,7 @@ function pbfPut(key, buf) {
 const pbfInflight = new Map();	// url -> Promise<ArrayBuffer|null>
 const pbfCache = new Map();		// url -> ArrayBuffer (삽입순 LRU)
 export function fetchTileBuffer(src) {
-	let path = "/data/v3/" + src.z + "/" + src.x + "/" + src.y + ".pbf";	// 캐시 키는 오리진 무관(래치돼도 재사용)
+	let path = "/data/" + TILE_DATA_ID + "/" + src.z + "/" + src.x + "/" + src.y + ".pbf";	// 캐시 키는 오리진 무관(래치돼도 재사용)
 	let hit = pbfCache.get(path);
 	if (hit) {
 		pbfCache.delete(path); pbfCache.set(path, hit);	// 최근 사용으로 올린다
@@ -630,11 +646,11 @@ export function fetchTileBuffer(src) {
 	// 컨텍스트가 각자 받던 것이 이걸로 한 번으로 모인다.
 	let p = pbfCacheGet(src.z, src.x, src.y).then((cached) => {
 		if (cached) { return cached; }
-		return fetchMaybeTimed(g_pbfOrigin + path)
+		return fetchMaybeTimed(g_pbfOrigin + path + PBF_QUERY)		// iyeti78_260928 데이터 버전(pbf-cache.js 주석)
 		.then((r) => { if (r.ok) { g_originProven = true; return r.arrayBuffer(); } return null; })
 		.catch(() => {			// 네트워크/CORS/매달림 — 맞은편 오리진 재시도, 성공하면 래치
 			let alt = (g_pbfOrigin === TILE_ORIGIN) ? TILE_ORIGIN_ALT : TILE_ORIGIN;
-			return fetch(alt + path)
+			return fetch(alt + path + PBF_QUERY)
 				.then((r) => (r.ok ? r.arrayBuffer() : null))
 				.then((buf) => { if (buf) { g_pbfOrigin = alt; g_originProven = true; } return buf; })
 				.catch(() => null);
@@ -1112,7 +1128,7 @@ function addStat(s) {
 //         칸 하나가 36/2^L 도 정사각(경도·위도 각각). **IDY 는 남쪽이 0**(TMS).
 //         검증: 설악산(128.4655, 38.1194) L13 → IDX 70193 (계산 70193.1), IDY 29152±2.
 // 65×65 를 256px 타일에 깔면 텍셀당 4px 이라 확대해도 부드럽다(사용자 지적 그대로).
-const DEM_URL = (self.location && self.location.origin) + "/__xdhs__/%L/%X/%Y.bin";	// XDViewer: 음영용 DEM도 로컬 서버 중계(타일 서버가 Origin 붙은 요청에 403)	// 5m DEM — gzip 응답(demTile 이 매직 보고 해제)
+const DEM_URL = ((self.location && self.location.origin) || "") + "/__xdhs__/%L/%X/%Y.bin";	// XDViewer: 음영용 DEM 도 로컬 중계	// 5m DEM — gzip 응답(demTile 이 매직 보고 해제)
 const DEM_N = 65;						// 한 변 샘플 수
 // **egiscloud DEM 은 난독화가 없다(원시 높이 그대로)** — 복호를 끈다(2026-08-27, 엔진 encoding:false 와 짝).
 // vworld(XDServer3d)로 되돌리면 true 로: h = raw / (((IDX%10)+1)·0.5) + 70 (TileMesh.h decodeValue)
@@ -1982,7 +1998,8 @@ let g_styleKey = "boot";						// applyStyle 이 갱신
 // **렌더러를 고치면 이 숫자를 올릴 것.** 캐시 키에 들어가서 옛 타일이 자동으로 버려진다 —
 // 안 올리면 사용자 브라우저에 옛 그림(디더 무늬·바다 위 회색 얼룩 등)이 계속 남는다.
 // 변경 이력은 vector-tile-sw.js 의 (이전) 주석 줄에 그대로 남겨 두었다.
-export const RENDER_VER = "r69";	// r69: 도로명 타일 렌더링 제거(엔진 라벨로 일원화) / r68: 렌더 결과 영속 캐시를 워커가 직접 사용 + 음영 z 임계 통일(6->7 주 경로)
+export const RENDER_VER = "r70";	// r70: 원격(192·외부) 접속의 벡터타일 소스를 map.egisos.com(openmaptiles)으로 전환 — 소스 데이터가 달라져 218 로 그린 옛 렌더 캐시와 섞이지 않게(2026-09-30)
+// (이전) RENDER_VER = "r69";	// r69: 도로명 타일 렌더링 제거(엔진 라벨로 일원화) / r68: 렌더 결과 영속 캐시를 워커가 직접 사용 + 음영 z 임계 통일(6->7 주 경로)
 export function renderCacheKey(z, x, y) {
 	// 내용이 달라지는 축을 전부 넣는다 — 하나라도 빠지면 **다른 조건으로 구운 타일이 그대로 나온다**.
 	return "/__vtile__/" + RENDER_VER + "/" + g_styleKey + "/"

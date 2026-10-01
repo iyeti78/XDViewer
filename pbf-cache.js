@@ -12,20 +12,36 @@
 // **키에 렌더 버전을 넣지 않는다** — 원본 pbf 는 우리 렌더러 버전과 무관하다. 렌더러를 고쳤다고
 // 원본을 다시 받을 이유가 없다(렌더 결과 캐시는 vector-tile-render.js 가 따로 관리한다).
 // 오리진도 넣지 않는다 — 8443/8080 래치가 바뀌어도 같은 데이터다(코어 fetchTileBuffer 와 같은 규칙).
+//
+// iyeti78_260928 **데이터 버전은 넣어야 한다 — 빠뜨렸던 축이다.**
+// 위 문장은 "렌더러가 바뀌어도 원본은 그대로"라는 뜻이었는데 **원본 자체가 갱신되는 경우**를
+// 생각하지 않았다. 서버 데이터가 바뀌어도 키가 같아 클라이언트는 **TTL(7일) 동안 옛 타일**을 쓴다.
+// 강력 새로고침(Ctrl+Shift+R)은 HTTP 캐시만 무시하고 Cache API 는 안 건드려 더 안 보인다 —
+// 실측: 새로고침을 반복해도 vtile-pbf-v1 166건 / vtile-render-v5 169건이 그대로 남아 있었다.
+// 배포 서버의 overlay.js 에 손으로 `?v=260928kr2` 가 붙어 있던 것이 이 구멍을 막던 임시 조치다
+// (저장소 어느 브랜치에도 없었다 — 배포본만 고쳐져 있었다). 그것을 코드로 끌어온다.
+//
+// **서버 데이터를 갱신하면 이 값을 올린다.** 캐시 키와 요청 URL 에 함께 들어가므로 전 클라이언트가
+// 다음 방문에 새로 받는다. 서버는 이 쿼리를 무시한다(실측: `?v=` 유무로 응답 md5 동일).
+export const TILE_DATA_VER = "260928kr2";
+export const PBF_QUERY = "?v=" + TILE_DATA_VER;		// 요청 URL 에 붙이는 캐시버스터
 
 export const PBF_CACHE = "vtile-pbf-v1";
 const PBF_CACHE_MAX = 800;			// z14 pbf 가 100~300KB 라 대략 80~240MB. 장수로 세는 이유는 아래 prune 참고
 const PBF_TTL_MS = 7 * 24 * 3600 * 1000;	// 7일 — deploy/Caddyfile 의 pbf max-age 와 같은 값으로 맞춘다
 const STAMP = "x-cached-at";		// 저장 시각. Cache API 에 만료 개념이 없어 헤더로 직접 든다
 
-export function pbfCacheKey(z, x, y) {
-	return "/__pbf__/" + z + "/" + x + "/" + y;
+// ns(네임스페이스, 기본 없음) — 2026-09-30 GBA 건물 소스 추가. 같은 z/x/y 라도 소스가 다르면
+// 완전히 다른 내용이라(v3 "building" vs GBA "buildings") **키가 같으면 서로 덮어쓴다**.
+// 기존 호출자(렌더 워커·SW, poi/place/road)는 ns 를 안 넘겨 예전과 똑같은 키를 그대로 쓴다.
+export function pbfCacheKey(z, x, y, ns) {
+	return "/__pbf__/" + TILE_DATA_VER + (ns ? "/" + ns : "") + "/" + z + "/" + x + "/" + y;
 }
 
-export async function pbfCacheGet(z, x, y) {
+export async function pbfCacheGet(z, x, y, ns) {
 	try {
 		const c = await caches.open(PBF_CACHE);
-		const key = pbfCacheKey(z, x, y);
+		const key = pbfCacheKey(z, x, y, ns);
 		const hit = await c.match(key);
 		if (!hit) { return null; }
 		// 만료된 것은 **지우고 없는 셈 친다** — 그대로 두면 다음 조회에서 또 만료 판정만 반복한다.
@@ -36,11 +52,11 @@ export async function pbfCacheGet(z, x, y) {
 }
 
 let puts = 0;
-export async function pbfCachePut(z, x, y, buf) {
+export async function pbfCachePut(z, x, y, buf, ns) {
 	if (buf == null || buf.byteLength === 0) { return; }	// 빈 응답을 박아 두면 영구 구멍이 된다
 	try {
 		const c = await caches.open(PBF_CACHE);
-		const key = pbfCacheKey(z, x, y);
+		const key = pbfCacheKey(z, x, y, ns);
 		if (await c.match(key)) { return; }		// 워커 여럿이 동시에 받을 수 있다 — 넣기 직전 한 번 더 본다
 		await c.put(key, new Response(buf, {
 			headers: { "Content-Type": "application/x-protobuf", [STAMP]: String(Date.now()) },
