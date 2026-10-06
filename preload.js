@@ -116,6 +116,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     }
   },
   openExternal: (url) => shell.openExternal(url),
+  // 레이어 우클릭 → '파일 위치 열기'(원본 경로를 탐색기에서 선택 상태로 연다)
+  showItemInFolder: (p) => shell.showItemInFolder(p),
   getLocalFileUrl: (filePath) => ipcRenderer.invoke('get-local-file-url', filePath),
   getLocalServerPort: () => ipcRenderer.sendSync('get-local-server-port'),
   registerTilesetRoot: (dir) => ipcRenderer.sendSync('register-tileset-root', dir),

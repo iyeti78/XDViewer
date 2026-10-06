@@ -1450,6 +1450,56 @@
             nameBox.appendChild(nameBtn);
             menu.appendChild(nameBox);
 
+            // =========================
+            // 2-1) 원본 경로 / URL
+            // =========================
+            const srcPath = layerData.source || layerData.tilesetPath || layerData.layerItem?.dataset?.src || '';
+            if (srcPath) {
+                const isRemote = /^https?:\/\//i.test(srcPath);
+                const srcBox = document.createElement('div');
+                srcBox.className = 'context-menu-item';
+                srcBox.style.display = 'flex';
+                srcBox.style.alignItems = 'center';
+                srcBox.style.gap = '5px';
+                srcBox.onclick = (e) => e.stopPropagation();   // 메뉴가 닫히지 않게
+
+                // 읽기 전용 입력창 — Electron 렌더러는 prompt()가 없어 선택·복사로 쓴다
+                const srcInput = document.createElement('input');
+                srcInput.type = 'text';
+                srcInput.readOnly = true;
+                srcInput.value = srcPath;
+                srcInput.title = srcPath;
+                srcInput.style.width = '200px';
+                srcInput.style.padding = '4px 8px';
+                srcInput.style.border = '1px solid #555';
+                srcInput.style.borderRadius = '3px';
+                srcInput.style.background = '#2d2d2d';
+                srcInput.style.color = '#ccc';
+                srcInput.style.outline = 'none';
+                srcInput.addEventListener('click', (e) => { e.stopPropagation(); srcInput.select(); });
+
+                const copyBtn = document.createElement('button');
+                copyBtn.textContent = '복사';
+                copyBtn.style.width = '50px';
+                copyBtn.onclick = async (e) => {
+                    e.stopPropagation();
+                    try { await navigator.clipboard.writeText(srcPath); }
+                    catch (err) { srcInput.select(); document.execCommand('copy'); }
+                    copyBtn.textContent = '복사됨';
+                    setTimeout(() => { copyBtn.textContent = '복사'; }, 1200);
+                };
+
+                srcBox.appendChild(srcInput);
+                srcBox.appendChild(copyBtn);
+                menu.appendChild(srcBox);
+
+                addMenuItem(isRemote ? '브라우저로 열기' : '파일 위치 열기', () => {
+                    if (isRemote) window.electronAPI?.openExternal(srcPath);
+                    else window.electronAPI?.showItemInFolder(srcPath);
+                    hideContextMenu();
+                });
+            }
+
 
             // =========================
             // 3) semantic type 판별
@@ -2533,7 +2583,7 @@
                     Module.getMap().setLighting(false);    // 힐셰이드가 영상에 들어 있으니 엔진 조명은 끔(기본 영상 얼룩 방지)
                     const [w, s, e, n] = dem.bounds;
                     loadMetaLayer(name, {
-                        pathOverride: src.url, keepCamera: true,
+                        pathOverride: src.url, keepCamera: true, sourceLabel: dem.name + ' 에서 생성',
                         meta: {
                             name, path: src.url, type: 'ETLT_PNG_IMAGE', file: 'png', iconKind: 'coverage',
                             level: { min: minL, max: maxL },
@@ -4014,6 +4064,7 @@
                 layerItem.appendChild(makeLayerIcon('tiles3d'));
                 layerItem.appendChild(label);
                 layerItem.appendChild(removeBtn);
+                setLayerSource(layerItem, label, filePath);
 
                 // 컨텍스트 메뉴 추가
                 layerItem.addEventListener('contextmenu', (e) => {
@@ -4257,6 +4308,7 @@
             // layer.meta 파일 없이 메타 객체를 만들어 그대로 로드
             loadMetaLayer(dirPath + '/layer.json', {
                 pathOverride: src.url,
+                sourceLabel: dirPath,
                 meta: {
                     name: name,
                     path: src.url,
@@ -4317,7 +4369,7 @@
             // jpg 타일은 엔진이 못 읽으므로, 요청 시마다 png로 변환해 주는 로컬 서버를 붙인다
             const src = await window.electronAPI.registerImageSource({ kind: 'xdjpg', srcDir: dirPath });
             console.log(`jpg 타일 감지 -> 요청 시 png 변환 (level ${meta.level.min}~${meta.level.max})\n${src.url}`);
-            loadMetaLayer(metaPath, { pathOverride: src.url });
+            loadMetaLayer(metaPath, { pathOverride: src.url, sourceLabel: dirPath });
         }
 
         // ============ DEM 배율 상태 (분석 패널 슬라이더 ↔ loadMetaLayer 공유) ============
@@ -4356,6 +4408,15 @@
             ETLT_BASE_DEM: 'dem', ETLT_VECTOR_PIPE: 'pipe', ETLT_POINT_CLOUD: 'pointcloud',
             ETLT_REAL3D: 'real3d', ETLT_3DPOINT: 'points'
         };
+        // 레이어가 어디서 왔는지(로컬 경로 / URL)를 항목에 남긴다.
+        // 이름만으로는 같은 이름의 다른 폴더를 구분할 수 없어서(예: 여러 폴더의 layer.meta가
+        // 전부 `33601010.tif`) 마우스 오버 툴팁과 우클릭 메뉴에서 원본을 확인할 수 있게 한다.
+        function setLayerSource(layerItem, label, src) {
+            if (!src) return;
+            if (layerItem) layerItem.dataset.src = src;
+            if (label) label.title = (label.textContent || '') + String.fromCharCode(10) + src;
+        }
+
         function makeLayerIcon(kind) {
             const def = LAYER_ICONS[kind] || LAYER_ICONS.imagery;
             const el = document.createElement('i');
@@ -4393,6 +4454,7 @@
             // layer.meta 없이 메타 객체를 만들어 기존 경로(영상 레이어 / ETLT_BASE_DEM demBox)로 로드
             loadMetaLayer(filePath, {
                 pathOverride: src.url,
+                sourceLabel: filePath,
                 keepCamera: keepCamera,
                 demSourceId: isTerrain ? src.id : undefined,
                 meta: {
@@ -4498,7 +4560,7 @@
                     }
                     meta.path = baseUrl; // 파일의 path는 서버 로컬 경로라 URL 폴더로 대체
                     console.log(`원격 layer.meta: ${meta.name} (${meta.type}) <- ${baseUrl}`);
-                    loadMetaLayer(url, { meta: meta, pathOverride: baseUrl });
+                    loadMetaLayer(url, { meta: meta, pathOverride: baseUrl, sourceLabel: url });
                     return;
                 }
                 if (lower.endsWith('.geojson') || lower.endsWith('.json')) {
@@ -4513,7 +4575,7 @@
                         alert('GeoJSON에 feature가 없습니다.\n\n' + url);
                         return;
                     }
-                    loadGeojsonLayerFromData(name.replace(/\.(geo)?json$/i, ''), data.features[0].geometry.type, data);
+                    loadGeojsonLayerFromData(name.replace(/\.(geo)?json$/i, ''), data.features[0].geometry.type, data, false, url);
                     return;
                 }
                 alert('지원하지 않는 URL입니다.\n\n' + url + '\n\n지원: tileset.json, layer.meta, .geojson');
@@ -5462,7 +5524,7 @@
 
             // GeoJSON 형태의 데이터 객체 생성하여 기존 레이어 생성 로직 재사용
             const data = { features: features };
-            loadGeojsonLayerFromData(fileName, 'Point', data, true);
+            loadGeojsonLayerFromData(fileName, 'Point', data, true, filePath);
         }
 
         // ============ glTF/GLB 처리 ============
@@ -5521,6 +5583,7 @@
             layerItem.appendChild(makeLayerIcon('model'));
             layerItem.appendChild(label);
             layerItem.appendChild(removeBtn);
+            setLayerSource(layerItem, label, filePath);
 
             makeDraggable(layerItem, layer, layerList);
             document.getElementById('interface').appendChild(layerItem);
@@ -5613,6 +5676,7 @@
             layerItem.appendChild(makeLayerIcon('model'));
             layerItem.appendChild(label);
             layerItem.appendChild(removeBtn);
+            setLayerSource(layerItem, label, filePath);
 
             makeDraggable(layerItem, layer, layerList);
             document.getElementById('interface').appendChild(layerItem);
@@ -5627,14 +5691,14 @@
                     return;
                 }
                 const type = data.features[0].geometry.type;
-                loadGeojsonLayerFromData(fileName, type, data);
+                loadGeojsonLayerFromData(fileName, type, data, false, filePath);
             }).catch(err => {
                 console.error("GeoJSON 파일 로드 오류:", err);
                 console.error("파일명:", fileName);
             });
         }
 
-        function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false) {
+        function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false, sourcePath = '') {
                 // SQLite에 GeoJSON 데이터 저장 (CSV에서 호출된 경우 skip)
                 if (!skipSqlImport && sqlReady && data.features) {
                     const sqlTable = importGeoJsonToSqlite(fileName, data.features);
@@ -6103,6 +6167,7 @@
                 }
                 layerHeader.appendChild(label);
                 layerHeader.appendChild(removeBtn);
+                setLayerSource(layerContainer, label, sourcePath);
 
 
                 // 속성 패널 헤더 (닫기 버튼 포함)
@@ -6430,6 +6495,7 @@
                         propertiesContent: propertiesContainer,
                         originalLayerName: originalLayerName,
                         fileName: fileName,
+                        source: sourcePath,
                         style: style,
                         updateStyle: updateStyle
                     };
@@ -6496,6 +6562,9 @@
         // opts.keepCamera  : true면 레이어 중심으로 카메라를 옮기지 않음 (전구 범위 DEM 등)
         // opts.demSourceId : 지형(sdb) 소스 id — DEM 배율(set-dem-scale) 대상
         function loadMetaLayer(filePath, opts = {}) {
+            // 레이어 정보에 보여 줄 원본. 메타 객체를 즉석에서 만들어 부르는 경우(폴더·sdb·원격)는
+            // 호출자가 sourceLabel로 실제 드롭한 경로/URL을 준다.
+            const sourcePath = opts.sourceLabel || filePath;
             const source = opts.meta
                 ? Promise.resolve(JSON.stringify(opts.meta))
                 : window.electronAPI.readMeta(filePath);
@@ -6638,6 +6707,7 @@
                             layerItem.appendChild(makeLayerIcon('dem'));
                             layerItem.appendChild(label);
                             layerItem.appendChild(removeBtn);
+                            setLayerSource(layerItem, label, sourcePath);
                             document.getElementById('interface').appendChild(layerItem);
                             index++;
                             return;
@@ -6697,6 +6767,7 @@
                             layerItem.appendChild(checkbox);
                             layerItem.appendChild(makeLayerIcon(jsonData.iconKind || LAYER_TYPE_ICON[layerType] || 'imagery'));
                             layerItem.appendChild(label);
+                            setLayerSource(layerItem, label, sourcePath);
 
                             if (layerType == "ETLT_VECTOR_PIPE") {
                                 const transparencyBtn = document.createElement('button');
@@ -6716,13 +6787,19 @@
                                 e.preventDefault();
                                 e.stopPropagation();
 
-                                window.currentContextLayer = {
+                                const layerData = {
                                     layerItem: layerItem,
                                     layer: layer,
                                     label: label,
-                                    removeBtn: removeBtn
+                                    removeBtn: removeBtn,
+                                    fileName: layerName,
+                                    source: sourcePath
                                 };
+                                window.currentContextLayer = layerData;
 
+                                // 영상 레이어도 메뉴를 구성한다 — 안 부르면 직전 레이어의 메뉴가
+                                // 그대로 남거나(다른 레이어를 먼저 열었을 때) 빈 메뉴가 뜬다.
+                                buildContextMenu(layerData);
                                 showContextMenu(e, layerItem);
                             });
 
