@@ -1133,7 +1133,9 @@
 
         // 상세도(= 엔진의 maxGeometricError). 작을수록 더 깊은 레벨까지 타일을 가져온다.
         // 실측(2억 점 타일셋, 같은 카메라에서 받은 타일 수): 기본 284 / 8 → 538 / 4 → 1,295 / 1 → 3,501.
-        // 기본값은 엔진 기본보다 한 단계 촘촘한 8.
+        // 기본값은 **엔진 기본(16)** — 한 단계 촘촘한 8로 두었더니 큰 포인트 클라우드를 오래 보면
+        // 그래픽 자원이 바닥나 WebGL 컨텍스트가 끊겼다(사용자 지시 2026-10-08). 더 상세히 볼 때는
+        // 레이어 설정에서 올린다(선택은 localStorage xdv.tilesDetail에 남는다).
         const TILES_DETAIL_LEVELS = [
             { value: 16, label: '기본 (가벼움)' },
             { value: 8, label: '한 단계 상세' },
@@ -1142,7 +1144,7 @@
         ];
         const TILES_DETAIL_DEFAULT = (() => {
             try { const v = Number(localStorage.getItem('xdv.tilesDetail')); if (TILES_DETAIL_LEVELS.some(l => l.value === v)) return v; } catch (e) { /* 저장소 없음 */ }
-            return 8;
+            return 16;
         })();
 
         /** 3D Tiles 레이어 하나 만들기 (이름·URL·고도 offset·상세도·포인트 설정) */
