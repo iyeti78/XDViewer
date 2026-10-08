@@ -1024,6 +1024,19 @@ function ensureLocalFileServer() {
             //   basemap dem(encoding false) — gzip(65×65 float32 LE), 값이 곧 높이
             if (urlPath.startsWith('/__xdbase__/')) {
                 const rest = req.url.substring('/__xdbase__'.length);   // 쿼리 포함 원 경로
+                // **데이터에 없는 레벨은 서버에 묻지 않고 바로 `NG`로 답한다.**
+                // 서버도 없는 레벨에는 200 + 본문 `NG`(2바이트)를 주므로 엔진이 보는 답은 같지만,
+                // 왕복(수백 ms)이 사라진다. 엔진은 "타일 없음"을 기억하지 않고 **같은 타일을 계속
+                // 다시 묻기 때문에**(샌드박스 주석) 그 지연이 쌓여 지형 메시가 검은 쐐기로 찢어졌다
+                // (실측: 역삼공원 일대, 벡터 배경에서만. 샌드박스는 XHR 훅으로 같은 일을 한다).
+                // 엔진 쪽 `setDemLevelRange`로 막는 길도 있으나 샌드박스에서 수면 메시가 깨지고
+                // free()에서 트랩이 나 쓰지 않는다(2026-09-28 샌드박스 주석).
+                const lvm = /[?&]Level=(\d+)/.exec(rest);
+                if (lvm && baseTerrain.maxLevel >= 0 && Number(lvm[1]) > baseTerrain.maxLevel) {
+                    baseNgServed++;
+                    res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/octet-stream' });
+                    return res.end(BASE_NG);
+                }
                 const target = baseTerrain.url + rest;
                 // 프록시가 실패 지점이 되면 엔진이 그 타일을 높이 0으로 그려 사각형 구멍이 생긴다(실측) → 3회 재시도 + 성공 응답 캐시
                 fetchBaseWithRetry(target).then(async (r) => {
@@ -1578,9 +1591,11 @@ let baseDemScale = 1;
 ipcMain.handle('set-base-dem-scale', (event, scale) => { baseDemScale = Number(scale) || 1; return baseDemScale; });
 
 // 배경 지형 서버(렌더러가 초기화 전에 알려준다). 기본은 basemap 5m DEM.
-let baseTerrain = { url: 'https://basemap.egiscloud.com', encoding: false };
+let baseTerrain = { url: 'https://basemap.egiscloud.com', encoding: false, maxLevel: 13 };
+const BASE_NG = Buffer.from('NG');   // 서버가 없는 레벨에 주는 답과 같은 본문(2바이트)
+let baseNgServed = 0;                // 서버 대신 돌려준 횟수(검증용)
 ipcMain.on('set-base-terrain', (event, cfg) => {
-    if (cfg && typeof cfg.url === 'string') baseTerrain = { url: cfg.url, encoding: !!cfg.encoding };
+    if (cfg && typeof cfg.url === 'string') baseTerrain = { url: cfg.url, encoding: !!cfg.encoding, maxLevel: Number.isFinite(cfg.maxLevel) ? cfg.maxLevel : 13 };
     event.returnValue = baseTerrain;
 });
 

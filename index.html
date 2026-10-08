@@ -4800,16 +4800,16 @@
         //  - ETOPO_2022   : 전세계·수심 포함, 레벨 0~7
         //  - VWorld dem   : 레벨 0~14, 인코딩된 값(raw = a·(높이−70))
         const BASE_TERRAINS = [
-            { id: 'basemap5m', label: 'basemap 5m DEM (한국, 0~13)', url: 'https://basemap.egiscloud.com', name: 'dem_korea_2019_2020_5m', servername: 'XDServer', encoding: false },
-            { id: 'etopo2022', label: 'ETOPO_2022 (전세계·수심, 0~7)', url: 'https://basemap.egiscloud.com', name: 'ETOPO_2022', servername: 'XDServer', encoding: false },
-            { id: 'vworld', label: 'VWorld 기본 DEM', url: 'https://xdworld.vworld.kr', name: 'dem', servername: 'XDServer3d', encoding: true }
+            { id: 'basemap5m', label: 'basemap 5m DEM (한국, 0~13)', url: 'https://basemap.egiscloud.com', name: 'dem_korea_2019_2020_5m', servername: 'XDServer', encoding: false, maxLevel: 13 },
+            { id: 'etopo2022', label: 'ETOPO_2022 (전세계·수심, 0~7)', url: 'https://basemap.egiscloud.com', name: 'ETOPO_2022', servername: 'XDServer', encoding: false, maxLevel: 7 },
+            { id: 'vworld', label: 'VWorld 기본 DEM', url: 'https://xdworld.vworld.kr', name: 'dem', servername: 'XDServer3d', encoding: true, maxLevel: 14 }
         ];
         const BASE_TERRAIN = (() => {
             let id = 'basemap5m';
             try { const v = localStorage.getItem('xdv.baseTerrain'); if (v && BASE_TERRAINS.some(t => t.id === v)) id = v; } catch (e) { /* 저장소 없음 */ }
             return BASE_TERRAINS.find(t => t.id === id);
         })();
-        try { window.electronAPI.setBaseTerrain({ url: BASE_TERRAIN.url, encoding: BASE_TERRAIN.encoding }); } catch (e) { console.warn('배경 지형 설정 실패:', e.message); }
+        try { window.electronAPI.setBaseTerrain({ url: BASE_TERRAIN.url, encoding: BASE_TERRAIN.encoding, maxLevel: BASE_TERRAIN.maxLevel }); } catch (e) { console.warn('배경 지형 설정 실패:', e.message); }
 
         // ---- 별상자(우주 배경) ----
         // 엔진은 `SetResourceServerAddr`로 준 주소 뒤에 `StarBox/tycho2t3_80_{px,nx,py,ny,pz,nz}.jpg`를 붙여 큐브맵을 받는다.
