@@ -3387,11 +3387,41 @@
             let currentTab = null;
             let currentContextLayer = null;
 
-            // WebGL canvas가 포커스를 가져가지 않도록 설정
+            // WebGL 컨텍스트가 끊기면(GPU 메모리 고갈·드라이버 리셋) 엔진은 복구하지 못한다.
+            // 그대로 두면 다음 드로우에서 `_emscripten_glVertexAttribPointer`가
+            // `Cannot set properties of undefined (setting 'clientside')`로 터지며 매 프레임 로그를
+            // 채운다 — 그건 원인이 아니라 결과다. 끊긴 사실을 화면에 알리고 새로고침을 권한다.
+            let glLost = false;
+            const onGlContextLost = (e) => {
+                if (glLost) return;
+                glLost = true;
+                console.error('WebGL 컨텍스트가 끊겼습니다(그래픽 자원 부족 또는 드라이버 리셋). ' +
+                              '이후의 엔진 오류는 이것의 결과입니다.');
+                const box = document.createElement('div');
+                box.style.cssText = 'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);' +
+                    'z-index:99999;background:#2d2d2d;color:#eee;border:1px solid #555;border-radius:6px;' +
+                    'padding:18px 22px;font-size:13px;line-height:1.7;box-shadow:0 6px 24px rgba(0,0,0,.5);text-align:center';
+                box.innerHTML = '<b>그래픽 컨텍스트가 끊겼습니다</b><br>' +
+                    '그래픽 메모리가 부족하거나 드라이버가 재시작된 것입니다.<br>' +
+                    '3D Tiles 상세도를 한 단계 낮추면 덜 발생합니다.<br><br>';
+                const btn = document.createElement('button');
+                btn.textContent = '새로고침';
+                btn.style.cssText = 'padding:6px 18px;cursor:pointer';
+                btn.onclick = () => location.reload();
+                box.appendChild(btn);
+                document.body.appendChild(box);
+            };
+
+            // WebGL canvas가 포커스를 가져가지 않도록 설정 + 컨텍스트 손실 감시
             const disableCanvasFocus = () => {
                 const canvases = mapElement.querySelectorAll('canvas');
                 canvases.forEach(canvas => {
                     canvas.tabIndex = -1;
+                    if (!canvas._glLostHooked) {
+                        canvas._glLostHooked = true;
+                        canvas.addEventListener('webglcontextlost', onGlContextLost);
+                        canvas.addEventListener('webglcontextrestored', () => console.warn('WebGL 컨텍스트가 복구되었지만 엔진은 이어서 쓰지 못합니다 — 새로고침이 필요합니다.'));
+                    }
                 });
             };
             // 초기 설정 및 MutationObserver로 동적 canvas 감시

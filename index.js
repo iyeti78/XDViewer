@@ -1179,6 +1179,15 @@ function createWindow() {
     // 브라우저 창에 HTML 파일 로드
     // **file:// 가 아니라 로컬 HTTP로 띄운다.** file:// 은 출처가 불투명해 CORS 이미지 로딩이 막히고
     // (엔진 WMTS 배경지도가 흰 화면), 워커도 file: 로만 만들 수 있어 제약이 많다.
+    // GPU 프로세스가 죽으면 렌더러의 WebGL 컨텍스트가 끊긴다(3D Tiles를 오래 보다 보면 생긴다).
+    // 렌더러 쪽에서는 CONTEXT_LOST_WEBGL 만 보이고 원인이 안 보이므로 여기서 사유를 남긴다.
+    app.on('child-process-gone', (_e, details) => {
+        console.error(`[proc] ${details.type} 종료: reason=${details.reason} exitCode=${details.exitCode}`);
+    });
+    mainWindow.webContents.on('render-process-gone', (_e, details) => {
+        console.error(`[proc] 렌더러 종료: reason=${details.reason} exitCode=${details.exitCode}`);
+    });
+
     mainWindow.loadURL(`http://127.0.0.1:${localFileServerPort}/index.html`);
 
     // 앱이 꺼진 상태에서 layer.meta 더블클릭으로 실행된 경우, 경로를 렌더러에 전달
