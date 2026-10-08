@@ -1143,7 +1143,17 @@
             { value: 1, label: '최대 (무거움)' }
         ];
         const TILES_DETAIL_DEFAULT = (() => {
-            try { const v = Number(localStorage.getItem('xdv.tilesDetail')); if (TILES_DETAIL_LEVELS.some(l => l.value === v)) return v; } catch (e) { /* 저장소 없음 */ }
+            try {
+                // 기본값을 8에서 16으로 되돌리면서(2026-10-08) **저장된 선택도 한 번 지운다** —
+                // 안 지우면 예전에 8을 고른 적이 있는 설치본은 기본값이 바뀐 줄 모른 채 계속 8로 뜬다.
+                // 플래그를 남겨 두므로 이후에 사용자가 고른 값은 그대로 유지된다.
+                if (!localStorage.getItem('xdv.tilesDetailReset')) {
+                    localStorage.removeItem('xdv.tilesDetail');
+                    localStorage.setItem('xdv.tilesDetailReset', '1');
+                }
+                const v = Number(localStorage.getItem('xdv.tilesDetail'));
+                if (TILES_DETAIL_LEVELS.some(l => l.value === v)) return v;
+            } catch (e) { /* 저장소 없음 */ }
             return 16;
         })();
 
