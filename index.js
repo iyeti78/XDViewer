@@ -243,6 +243,144 @@ function transcodeJpgBuffer(buf) {
     return any ? encodePng(256, 256, 6, rgba) : null;
 }
 
+// ============ DDS 타일 -> png ============
+//
+// 엔진 영상 타일은 png만 요청한다(`{layerPath}/{L}/{IDY}/{IDY}_{IDX}.png`). wasm 안의 `.dds`는
+// 3DS 모델 텍스처 경로 쪽이고 타일에는 쓰이지 않는다(문자열 위치로 확인). 그래서 jpg와 같은 방식으로
+// **요청이 올 때마다 png로 바꿔** 돌려준다.
+//
+// 지원 포맷: DXT1(BC1) · DXT3(BC2) · DXT5(BC3) 압축과 무압축 32/24비트(BGRA·RGBA·BGR·RGB).
+// 밉맵이 들어 있어도 첫 번째(가장 큰) 레벨만 읽는다. DDS는 기본이 **아래에서 위로** 저장되는
+// 포맷이 아니라 위에서 아래(좌상단 원점)이므로 뒤집지 않는다.
+const DDS_MAGIC = 0x20534444;   // 'DDS '
+
+/** 565 색을 8비트 3채널로 */
+function rgb565(c) {
+    return [((c >> 11) & 31) * 255 / 31 | 0, ((c >> 5) & 63) * 255 / 63 | 0, (c & 31) * 255 / 31 | 0];
+}
+
+/** BC1/2/3 블록 한 개(4x4)를 rgba 버퍼에 쓴다 */
+function decodeBlock(src, o, out, ox, oy, w, h, mode) {
+    let a = null, alphaBits = null;
+    if (mode === 2) {            // BC2: 4비트 알파 16개
+        a = [];
+        for (let i = 0; i < 16; i++) {
+            const v = (src[o + (i >> 1)] >> ((i & 1) * 4)) & 15;
+            a.push(v * 17);
+        }
+        o += 8;
+    } else if (mode === 3) {     // BC3: 알파도 보간 팔레트
+        const a0 = src[o], a1 = src[o + 1];
+        const pal = [a0, a1];
+        if (a0 > a1) { for (let i = 1; i <= 6; i++) pal.push(((7 - i) * a0 + i * a1) / 7 | 0); }
+        else { for (let i = 1; i <= 4; i++) pal.push(((5 - i) * a0 + i * a1) / 5 | 0); pal.push(0, 255); }
+        alphaBits = 0n;
+        for (let i = 0; i < 6; i++) alphaBits |= BigInt(src[o + 2 + i]) << BigInt(8 * i);
+        a = [];
+        for (let i = 0; i < 16; i++) a.push(pal[Number((alphaBits >> BigInt(3 * i)) & 7n)]);
+        o += 8;
+    }
+    const c0 = src.readUInt16LE(o), c1 = src.readUInt16LE(o + 2);
+    const p0 = rgb565(c0), p1 = rgb565(c1);
+    const pal = [p0, p1];
+    if (c0 > c1 || mode !== 1) {
+        pal.push([(2 * p0[0] + p1[0]) / 3 | 0, (2 * p0[1] + p1[1]) / 3 | 0, (2 * p0[2] + p1[2]) / 3 | 0]);
+        pal.push([(p0[0] + 2 * p1[0]) / 3 | 0, (p0[1] + 2 * p1[1]) / 3 | 0, (p0[2] + 2 * p1[2]) / 3 | 0]);
+    } else {
+        // BC1에서 c0 <= c1이면 세 번째는 중간색, 네 번째는 **투명**(1비트 알파)
+        pal.push([(p0[0] + p1[0]) >> 1, (p0[1] + p1[1]) >> 1, (p0[2] + p1[2]) >> 1]);
+        pal.push(null);
+    }
+    const bits = src.readUInt32LE(o + 4);
+    for (let i = 0; i < 16; i++) {
+        const x = ox + (i & 3), y = oy + (i >> 2);
+        if (x >= w || y >= h) continue;
+        const c = pal[(bits >> (2 * i)) & 3];
+        const d = (y * w + x) * 4;
+        if (c === null) { out[d] = out[d + 1] = out[d + 2] = out[d + 3] = 0; continue; }
+        out[d] = c[0]; out[d + 1] = c[1]; out[d + 2] = c[2];
+        out[d + 3] = a ? a[i] : 255;
+    }
+}
+
+/** DDS 바이트 -> { width, height, rgba }. 못 읽으면 null */
+function decodeDds(buf) {
+    if (!buf || buf.length < 128 || buf.readUInt32LE(0) !== DDS_MAGIC) return null;
+    const h = buf.readUInt32LE(12), w = buf.readUInt32LE(16);
+    const pfFlags = buf.readUInt32LE(80);
+    const fourCC = buf.toString('latin1', 84, 88);
+    const rgbBits = buf.readUInt32LE(88);
+    const rMask = buf.readUInt32LE(92), gMask = buf.readUInt32LE(96), bMask = buf.readUInt32LE(100), aMask = buf.readUInt32LE(104);
+    let off = 128;
+    if (fourCC === 'DX10') off += 20;          // DXGI 헤더는 건너뛴다(아래에서 포맷을 못 읽으면 포기)
+    if (!w || !h || w > 8192 || h > 8192) return null;
+    const rgba = Buffer.alloc(w * h * 4);
+
+    if ((pfFlags & 0x4) && (fourCC === 'DXT1' || fourCC === 'DXT3' || fourCC === 'DXT5')) {
+        const mode = fourCC === 'DXT1' ? 1 : fourCC === 'DXT3' ? 2 : 3;
+        const blockBytes = mode === 1 ? 8 : 16;
+        const bw = Math.ceil(w / 4), bh = Math.ceil(h / 4);
+        if (buf.length < off + bw * bh * blockBytes) return null;
+        for (let by = 0; by < bh; by++) {
+            for (let bx = 0; bx < bw; bx++) {
+                decodeBlock(buf, off + (by * bw + bx) * blockBytes, rgba, bx * 4, by * 4, w, h, mode);
+            }
+        }
+        return { width: w, height: h, rgba };
+    }
+    if ((pfFlags & 0x40) && (rgbBits === 32 || rgbBits === 24)) {
+        const bpp = rgbBits / 8;
+        if (buf.length < off + w * h * bpp) return null;
+        const shift = (m) => { let n = 0; while (m && !(m & 1)) { m >>>= 1; n++; } return n; };
+        const rs = shift(rMask), gs = shift(gMask), bs = shift(bMask), as = aMask ? shift(aMask) : 0;
+        for (let i = 0; i < w * h; i++) {
+            const o = off + i * bpp;
+            const v = bpp === 4 ? buf.readUInt32LE(o) : (buf[o] | (buf[o + 1] << 8) | (buf[o + 2] << 16));
+            rgba[i * 4] = (v & rMask) >>> rs;
+            rgba[i * 4 + 1] = (v & gMask) >>> gs;
+            rgba[i * 4 + 2] = (v & bMask) >>> bs;
+            rgba[i * 4 + 3] = aMask ? ((v & aMask) >>> as) : 255;
+        }
+        return { width: w, height: h, rgba };
+    }
+    return null;   // 압축 포맷(BC4~7·DX10)은 아직 못 읽는다
+}
+
+/** dds 바이트 -> png 버퍼. 못 읽으면 null */
+function transcodeDdsBuffer(buf) {
+    const d = decodeDds(buf);
+    if (!d) return null;
+    return encodePng(d.width, d.height, 6, d.rgba);
+}
+
+function transcodeDdsTile(file) {
+    if (!fs.existsSync(file)) return null;
+    return transcodeDdsBuffer(fs.readFileSync(file));
+}
+
+/**
+ * XDWorld 배치 폴더에서 타일 파일을 찾는다. **파일명 자릿수가 레벨마다 다르다**(terra-gen 실측):
+ * 번호가 10000 미만이면 4자리, 이상이면 8자리이고 한 이름 안에서 섞이기도 한다
+ * (`10/3600/3600_8740.dds` · `11/7192/7192_00017487.dds` · `12/00014384/00014384_00034975.dds`).
+ * 폴더 DEM의 openDemDir와 같은 방식으로 조합을 시도하고, 맞은 조합을 기억해 다음 요청은 한 번에 찾는다.
+ */
+const XD_PADS = [(n) => String(n).padStart(8, '0'), (n) => String(n).padStart(4, '0'), (n) => String(n)];
+function findXdTileFile(src, L, idx, idy, ext) {
+    const order = [];
+    if (src._pad) order.push(src._pad);
+    for (let yi = 0; yi < XD_PADS.length; yi++) {
+        for (let xi = 0; xi < XD_PADS.length; xi++) {
+            if (!src._pad || src._pad[0] !== yi || src._pad[1] !== xi) order.push([yi, xi]);
+        }
+    }
+    for (const [yi, xi] of order) {
+        const y = XD_PADS[yi](idy), x = XD_PADS[xi](idx);
+        const f = path.join(src.srcDir, String(L), y, `${y}_${x}.${ext}`);
+        if (fs.existsSync(f)) { src._pad = [yi, xi]; return f; }
+    }
+    return null;
+}
+
 /** 요청된 XDWorld 타일(L, idx, idy) 하나를 png 버퍼로 만든다. 데이터 없으면 null. 커버리지는 Promise 반환 */
 function produceXdTile(src, L, idx, idy) {
     if (src.kind === 'demcolor') return renderDemColorTile(src, L, idx, idy);   // DEM → 연속 그라데이션(+힐셰이드) png
@@ -251,10 +389,16 @@ function produceXdTile(src, L, idx, idy) {
         // gpkg/sdb: XDWorld 격자 그대로라 재투영 없음. png는 그대로, jpg는 png로 변환
         const blob = src.db.getTile(L, idx, idy);
         if (!blob) return null;
-        return blobFormat(blob) === 'jpg' ? transcodeJpgBuffer(blob) : blob;
+        const fmt = blobFormat(blob);
+        if (fmt === 'jpg') return transcodeJpgBuffer(blob);
+        if (fmt === 'dds') return transcodeDdsBuffer(blob);
+        return blob;
     }
-    if (src.kind === 'xdjpg') {
-        return transcodeJpgTile(path.join(src.srcDir, String(L), pad8(idy), `${pad8(idy)}_${pad8(idx)}.jpg`));
+    if (src.kind === 'xdjpg' || src.kind === 'xddds') {
+        const ext = src.kind === 'xddds' ? 'dds' : (src.ext || 'jpg');
+        const file = findXdTileFile(src, L, idx, idy, ext);
+        if (!file) return null;
+        return src.kind === 'xddds' ? transcodeDdsTile(file) : transcodeJpgTile(file);
     }
     // cesium: EPSG:3857 피라미드에서 재샘플링
     const srcZ = Math.min(src.srcMaxLv, L + 3);
@@ -282,6 +426,7 @@ function blobFormat(buf) {
     if (buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) return 'webp';
     if ((buf[0] === 0x49 && buf[1] === 0x49) || (buf[0] === 0x4D && buf[1] === 0x4D)) return 'tiff';
     if (buf[0] === 0x1F && buf[1] === 0x8B) return 'gzip';
+    if (buf[0] === 0x44 && buf[1] === 0x44 && buf[2] === 0x53 && buf[3] === 0x20) return 'dds';
     return 'unknown';
 }
 
@@ -1512,6 +1657,7 @@ ipcMain.handle('get-local-file-url', async (event, filePath) => {
  * 영상 소스를 등록하고, 엔진에 넘길 layerPath(로컬 HTTP URL)를 돌려준다.
  * 타일은 요청이 올 때마다 생성되므로 사전 변환이 없다.
  *   kind 'xdjpg'  : XDWorld 배치의 jpg 타일 -> png 변환
+ *   kind 'xddds'  : XDWorld 배치의 dds 타일 -> png 변환(DXT1/3/5·무압축)
  *   kind 'cesium' : EPSG:3857 피라미드 -> EPSG:4326 재투영
  */
 ipcMain.handle('register-image-source', async (event, opts) => {

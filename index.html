@@ -4380,7 +4380,7 @@
             const lvDir = `${dirPath}/${minL}`;
             for (const idy of api.listDir(lvDir)) {
                 if (!api.isDirectory(`${lvDir}/${idy}`)) continue;
-                const f = api.listDir(`${lvDir}/${idy}`).find(n => /\.(png|jpe?g)$/i.test(n));
+                const f = api.listDir(`${lvDir}/${idy}`).find(n => /\.(png|jpe?g|dds)$/i.test(n));
                 if (f) return f.split('.').pop().toLowerCase();
             }
             return null;
@@ -4400,18 +4400,10 @@
                 return;
             }
 
-            const isImagery = meta.type === 'ETLT_PNG_IMAGE' || meta.type === 'ETLT_BASE_IMAGE';
-            const ext = isImagery ? detectXdTileExt(dirPath, meta.level.min) : null;
-
-            if (!isImagery || ext !== 'jpg' && ext !== 'jpeg') {
-                loadMetaLayer(metaPath);
-                return;
-            }
-
-            // jpg 타일은 엔진이 못 읽으므로, 요청 시마다 png로 변환해 주는 로컬 서버를 붙인다
-            const src = await window.electronAPI.registerImageSource({ kind: 'xdjpg', srcDir: dirPath });
-            console.log(`jpg 타일 감지 -> 요청 시 png 변환 (level ${meta.level.min}~${meta.level.max})\n${src.url}`);
-            loadMetaLayer(metaPath, { pathOverride: src.url, sourceLabel: dirPath });
+            // 여기서는 layer.meta가 읽히는지만 보고 넘긴다(위 try). jpg·dds 변환 분기는
+            // loadMetaLayer 안에 있다 — layer.meta를 바로 드롭하거나 더블클릭해도, 레이어 패널
+            // 입력창으로 넣어도 같은 길을 타야 하므로 여기서 중복해 처리하지 않는다.
+            loadMetaLayer(metaPath, { sourceLabel: dirPath });
         }
 
         // ============ DEM 배율 상태 (분석 패널 슬라이더 ↔ loadMetaLayer 공유) ============
@@ -6647,6 +6639,25 @@
                                 layerPath = metaDir;
                             }
                             // 경로는 있으나 레벨 폴더가 없는 경우(DEM 등 다른 구조)는 그대로 둔다
+                        }
+
+                        // **엔진은 영상 타일을 png로만 요청한다.** 로컬 폴더의 타일이 jpg·dds면
+                        // 요청 단위로 png를 만들어 주는 로컬 서버를 대신 물린다.
+                        // layer.meta의 `file`·`information.imageFormat`은 디스크와 어긋날 수 있어
+                        // (실측: file "dds"인데 파일은 png) **실제 파일 확장자**로 판정한다.
+                        // 여기 두는 이유: 폴더 드롭(loadXdworldFolder)·layer.meta 드롭/더블클릭·
+                        // 레이어 패널 입력창이 모두 이 함수를 지나기 때문이다(예전엔 폴더 드롭에만 있었다).
+                        if (!opts.pathOverride && !/^https?:\/\//i.test(layerPath)
+                            && (layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE')) {
+                            const tileExt = detectXdTileExt(layerPath, jsonData['level']['min']);
+                            const conv = tileExt === 'dds' ? 'xddds'
+                                : (tileExt === 'jpg' || tileExt === 'jpeg') ? 'xdjpg' : null;
+                            if (conv) {
+                                const conv_src = await window.electronAPI.registerImageSource({ kind: conv, srcDir: layerPath, ext: tileExt });
+                                if (conv_src && conv_src.error) { alert(`영상 소스를 등록하지 못했습니다.\n\n${conv_src.error}`); return; }
+                                console.log(`${tileExt} 타일 감지 -> 요청 시 png 변환 (level ${jsonData['level']['min']}~${jsonData['level']['max']})\n${conv_src.url}`);
+                                layerPath = conv_src.url;
+                            }
                         }
                         const minLon = jsonData['area']['min']['lon'];
                         const maxLon = jsonData['area']['max']['lon'];
