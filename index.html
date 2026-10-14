@@ -4012,7 +4012,11 @@
                 }
 
             }
-            if(filePath.endsWith('.tif') || filePath.endsWith('.tiff')) {
+            if (/\.tiff?$/i.test(filePath)) {
+                loadCogLayer(filePath);
+                return;
+            }
+            if (false) {
                 window.electronAPI.parseTIFHeader(filePath)
                 .then(info => {
                     if (info) {
@@ -4518,6 +4522,36 @@
                         min: { lon: west, lat: south, alt: 0 },
                         max: { lon: east, lat: north, alt: 0 }
                     }
+                }
+            });
+        }
+
+        /**
+         * GeoTIFF(COG) 한 장을 영상 레이어로. 미리 타일로 굽지 않고 메인이 요청 단위로 잘라 준다.
+         * 오버뷰·내부 타일이 없는 tif도 열리지만 줌아웃이 느리다(메인이 경고를 남긴다).
+         */
+        async function loadCogLayer(filePath) {
+            filePath = filePath.replace(/\\/g, '/');
+            const src = await window.electronAPI.registerImageSource({ kind: 'cog', file: filePath });
+            if (src.error) {
+                alert(`GeoTIFF를 영상 레이어로 열 수 없습니다.\n\n${filePath}\n\n${src.error}`);
+                return;
+            }
+            const name = filePath.split('/').pop().replace(/\.tiff?$/i, '');
+            const { bounds, minL, maxL, epsg, overviews, width, height, tiled } = src.info;
+            const [west, south, east, north] = bounds;
+            console.log(`GeoTIFF 등록: ${name} (${width}x${height}, EPSG:${epsg}, 오버뷰 ${overviews}단, ` +
+                        `내부타일 ${tiled ? '있음' : '없음'}, level ${minL}~${maxL})\n${src.url}`);
+            if (!tiled || overviews === 0) {
+                console.warn(`${name}: COG가 아니라 줌아웃이 느립니다. gdal_translate -of COG 로 변환하면 빨라집니다.`);
+            }
+            loadMetaLayer(filePath, {
+                pathOverride: src.url,
+                sourceLabel: filePath,
+                meta: {
+                    name: name, path: src.url, type: 'ETLT_PNG_IMAGE', file: 'png', iconKind: 'imagery',
+                    level: { min: minL, max: maxL },
+                    area: { min: { lon: west, lat: south, alt: 0 }, max: { lon: east, lat: north, alt: 0 } }
                 }
             });
         }

@@ -384,6 +384,7 @@ function findXdTileFile(src, L, idx, idy, ext) {
 /** 요청된 XDWorld 타일(L, idx, idy) 하나를 png 버퍼로 만든다. 데이터 없으면 null. 커버리지는 Promise 반환 */
 function produceXdTile(src, L, idx, idy) {
     if (src.kind === 'demcolor') return renderDemColorTile(src, L, idx, idy);   // DEM → 연속 그라데이션(+힐셰이드) png
+    if (src.kind === 'cog') return renderCogTile(src, L, idx, idy);             // GeoTIFF 한 장에서 잘라 만든 png
     if (src.kind === 'sqlite') {
         if (src.db.info.kind === 'coverage') return renderCoverageTile(src, L, idx, idy);   // Promise<png|null>
         // gpkg/sdb: XDWorld 격자 그대로라 재투영 없음. png는 그대로, jpg는 png로 변환
@@ -634,6 +635,213 @@ async function renderCoverageTile(src, L, idx, idy) {
             const g = Math.max(0, Math.min(255, Math.round((v - min) / range * 255)));
             const o = (py * 256 + px) * 4;
             rgba[o] = g; rgba[o + 1] = g; rgba[o + 2] = g; rgba[o + 3] = 255;
+            any = true;
+        }
+    }
+    return any ? encodePng(256, 256, 6, rgba) : null;
+}
+
+// ============ COG(Cloud Optimized GeoTIFF) 영상 ============
+//
+// 한 장짜리 GeoTIFF를 **요청 단위로 잘라** XDWorld 영상 타일(png)로 만들어 준다. 미리 타일로
+// 굽지 않고 그대로 서비스하는 길이다. 핵심은 두 가지다.
+//   1) **오버뷰(IFD)** — 줌아웃 타일을 원본 해상도에서 만들면 한 장에 수 초가 걸린다(실측:
+//      오버뷰 없는 8523x8359 tif에서 256px 한 장 3,652ms). 오버뷰가 있으면 1~27ms.
+//      그래서 요청 레벨에 가장 가까운 오버뷰를 골라 읽는다.
+//   2) **재투영** — 소스가 EPSG:5186 같은 투영좌표계면 XDWorld 격자(EPSG:4326)로 옮겨야 한다.
+//      proj4로 lon/lat → 소스 좌표를 계산하되, 픽셀마다 부르면 느려서(한 타일 65,536번)
+//      17x17 제어격자만 변환하고 그 사이는 이중선형으로 메운다(GDAL의 근사 변환과 같은 방식).
+//
+// 내부 타일(256x256)이 없는 평범한 tif도 열리기는 하지만 줌아웃이 느리다 — 등록할 때 경고한다.
+const proj4 = require('proj4');
+
+// proj4에 기본으로 없는 좌표계는 여기서 정의한다(국내에서 자주 쓰는 것 위주).
+// 없는 EPSG가 나오면 등록 단계에서 그 번호를 알려 주고 실패시킨다.
+const CRS_DEFS = {
+    5173: '+proj=tmerc +lat_0=38 +lon_0=125.0028902777778 +k=1 +x_0=200000 +y_0=500000 +ellps=bessel +units=m +no_defs',
+    5174: '+proj=tmerc +lat_0=38 +lon_0=127.0028902777778 +k=1 +x_0=200000 +y_0=500000 +ellps=bessel +units=m +no_defs',
+    5176: '+proj=tmerc +lat_0=38 +lon_0=129.0028902777778 +k=1 +x_0=200000 +y_0=500000 +ellps=bessel +units=m +no_defs',
+    5179: '+proj=tmerc +lat_0=38 +lon_0=127.5 +k=0.9996 +x_0=1000000 +y_0=2000000 +ellps=GRS80 +units=m +no_defs',
+    5181: '+proj=tmerc +lat_0=38 +lon_0=127 +k=1 +x_0=200000 +y_0=500000 +ellps=GRS80 +units=m +no_defs',
+    5185: '+proj=tmerc +lat_0=38 +lon_0=125 +k=1 +x_0=200000 +y_0=600000 +ellps=GRS80 +units=m +no_defs',
+    5186: '+proj=tmerc +lat_0=38 +lon_0=127 +k=1 +x_0=200000 +y_0=600000 +ellps=GRS80 +units=m +no_defs',
+    5187: '+proj=tmerc +lat_0=38 +lon_0=129 +k=1 +x_0=200000 +y_0=600000 +ellps=GRS80 +units=m +no_defs',
+    5188: '+proj=tmerc +lat_0=38 +lon_0=131 +k=1 +x_0=200000 +y_0=600000 +ellps=GRS80 +units=m +no_defs',
+    32651: '+proj=utm +zone=51 +datum=WGS84 +units=m +no_defs',
+    32652: '+proj=utm +zone=52 +datum=WGS84 +units=m +no_defs'
+};
+function crsDef(epsg) {
+    if (epsg === 4326) return 'EPSG:4326';
+    if (epsg === 3857 || epsg === 900913) return 'EPSG:3857';
+    return CRS_DEFS[epsg] || null;
+}
+
+/** COG(또는 일반 GeoTIFF) 열기. 실패하면 Error를 던진다. */
+async function openCog(file) {
+    const { fromFile } = require('geotiff');
+    const tiff = await fromFile(file);
+    const count = await tiff.getImageCount();
+    const base = await tiff.getImage(0);
+    const width = base.getWidth(), height = base.getHeight();
+    const bbox = base.getBoundingBox();                 // [minX, minY, maxX, maxY] (소스 좌표계)
+    const geo = base.getGeoKeys() || {};
+    const epsg = Number(geo.ProjectedCSTypeGeoKey || geo.GeographicTypeGeoKey || 0);
+    const def = crsDef(epsg);
+    if (!def) throw new Error(`좌표계 EPSG:${epsg || '알 수 없음'}를 지원하지 않습니다. index.js의 CRS_DEFS에 정의를 추가하세요.`);
+    const toLonLat = proj4(def, 'EPSG:4326');
+
+    // 범위를 경위도로 — 모서리만 보면 투영 왜곡으로 좁게 잡히므로 가장자리를 훑는다
+    let west = 180, south = 90, east = -180, north = -90;
+    const N = 16;
+    for (let i = 0; i <= N; i++) {
+        for (const [x, y] of [
+            [bbox[0] + (bbox[2] - bbox[0]) * i / N, bbox[1]],
+            [bbox[0] + (bbox[2] - bbox[0]) * i / N, bbox[3]],
+            [bbox[0], bbox[1] + (bbox[3] - bbox[1]) * i / N],
+            [bbox[2], bbox[1] + (bbox[3] - bbox[1]) * i / N]
+        ]) {
+            const [lon, lat] = toLonLat.forward([x, y]);
+            if (lon < west) west = lon;
+            if (lon > east) east = lon;
+            if (lat < south) south = lat;
+            if (lat > north) north = lat;
+        }
+    }
+
+    // 레벨 범위: 출력 픽셀 하나가 소스 픽셀 하나와 비슷해지는 레벨을 최대로 본다
+    const resDeg = Math.max((east - west) / width, (north - south) / height);
+    const maxL = Math.max(0, Math.min(19, Math.ceil(Math.log2(36 / (256 * resDeg)))));
+    const span = Math.max(east - west, north - south);
+    const minL = Math.max(0, Math.min(maxL, Math.floor(Math.log2(36 / span))));
+
+    // 오버뷰 목록(해상도 큰 것부터).
+    // **IFD에는 마스크도 섞여 있다** — GDAL이 `-mask`로 만든 COG는 RGB IFD와 1밴드 마스크 IFD가
+    // 번갈아 들어간다(실측: img_deflate_cog.tif는 IFD 14개 = 영상 7 + 마스크 7).
+    // 밴드 수로 갈라서 영상만 레벨로 쓰고, 같은 크기의 마스크를 짝지어 알파로 읽는다.
+    // (갈라 두지 않으면 줌아웃에서 마스크 IFD를 골라 전부 투명 = 빈 타일이 된다)
+    const bands = base.getSamplesPerPixel();
+    const levels = [], masks = new Map();
+    for (let i = 0; i < count; i++) {
+        const img = i === 0 ? base : await tiff.getImage(i);
+        const entry = { index: i, width: img.getWidth(), height: img.getHeight(), image: img };
+        if (img.getSamplesPerPixel() === bands) levels.push(entry);
+        else if (img.getSamplesPerPixel() === 1 && bands >= 3) masks.set(entry.width, entry);
+    }
+    levels.sort((a, b) => b.width - a.width);
+    for (const lv of levels) lv.mask = masks.get(lv.width) || null;
+
+    return {
+        tiff, levels, bbox, epsg, toLonLat,
+        samples: bands,
+        hasMask: masks.size > 0,
+        tiled: base.getTileWidth() < width,     // 내부 타일이 있으면 폭보다 작다
+        info: {
+            kind: 'imagery', schema: 'cog', format: 'tif',
+            bounds: [west, south, east, north], minL, maxL,
+            epsg, overviews: levels.length - 1, width, height, bands, mask: masks.size > 0,
+            tiled: base.getTileWidth() < width
+        }
+    };
+}
+
+/** COG에서 XDWorld 타일 한 장(256px png)을 만든다. 범위 밖이면 null */
+async function renderCogTile(src, L, idx, idy) {
+    const cog = src.cog;
+    const span = 36 / Math.pow(2, L);                       // 타일 한 변(도)
+    const tWest = -180 + idx * span, tSouth = -90 + idy * span;
+    const tEast = tWest + span, tNorth = tSouth + span;
+    const [bw, bs, be, bn] = cog.info.bounds;
+    if (tEast <= bw || tWest >= be || tNorth <= bs || tSouth >= bn) return null;   // 안 겹침
+
+    // 1) 제어격자(17x17)만 역투영해 소스 좌표를 구하고 사이는 보간한다
+    const G = 16;                                            // 격자 간격 = 256/16
+    const gx = new Float64Array((G + 1) * (G + 1)), gy = new Float64Array((G + 1) * (G + 1));
+    for (let j = 0; j <= G; j++) {
+        const lat = tNorth - (tNorth - tSouth) * (j / G);    // 출력은 위가 북쪽
+        for (let i = 0; i <= G; i++) {
+            const lon = tWest + (tEast - tWest) * (i / G);
+            let p;
+            try { p = cog.toLonLat.inverse([lon, lat]); } catch (e) { p = [NaN, NaN]; }
+            gx[j * (G + 1) + i] = p[0];
+            gy[j * (G + 1) + i] = p[1];
+        }
+    }
+    let sMinX = Infinity, sMinY = Infinity, sMaxX = -Infinity, sMaxY = -Infinity;
+    for (let k = 0; k < gx.length; k++) {
+        if (!Number.isFinite(gx[k]) || !Number.isFinite(gy[k])) continue;
+        if (gx[k] < sMinX) sMinX = gx[k];
+        if (gx[k] > sMaxX) sMaxX = gx[k];
+        if (gy[k] < sMinY) sMinY = gy[k];
+        if (gy[k] > sMaxY) sMaxY = gy[k];
+    }
+    if (!Number.isFinite(sMinX)) return null;
+
+    // 2) 요청 해상도에 가장 가까운 오버뷰를 고른다(출력 한 픽셀 ≈ 소스 한 픽셀)
+    const need = (sMaxX - sMinX) / 256;                      // 출력 픽셀당 소스 거리
+    const [bx0, by0, bx1, by1] = cog.bbox;
+    // levels는 해상도 높은 순. 요청보다 촘촘한 것 중 **가장 거친** 것을 고른다
+    // (처음 만났다고 바로 멈추면 원본 해상도만 골라 줌아웃 한 장에 수 초가 걸린다 — 실측 4.8s).
+    let pick = cog.levels[0];
+    for (const lv of cog.levels) {
+        if ((bx1 - bx0) / lv.width <= need) pick = lv;
+        else break;
+    }
+    const resX = (bx1 - bx0) / pick.width, resY = (by1 - by0) / pick.height;
+
+    // 3) 필요한 창만 읽는다(가장자리 1px 여유)
+    const px0 = Math.max(0, Math.floor((sMinX - bx0) / resX) - 1);
+    const px1 = Math.min(pick.width, Math.ceil((sMaxX - bx0) / resX) + 1);
+    const py0 = Math.max(0, Math.floor((by1 - sMaxY) / resY) - 1);
+    const py1 = Math.min(pick.height, Math.ceil((by1 - sMinY) / resY) + 1);
+    if (px1 <= px0 || py1 <= py0) return null;
+    // **readRasters 가 아니라 readRGB 로 읽는다.** COG의 JPEG는 YCbCr로 저장돼 있고
+    // readRasters 는 그 원값을 그대로 준다(실측: GDAL 64,64,162 ↔ readRasters 75,177,120 = YCbCr).
+    // readRGB 는 광도 해석(YCbCr·팔레트)을 풀어 밴드별 배열 [R,G,B]로 돌려준다.
+    let raster, maskBand = null;
+    try { raster = await pick.image.readRGB({ window: [px0, py0, px1, py1] }); }
+    catch (e) {
+        try { raster = await pick.image.readRasters({ window: [px0, py0, px1, py1] }); }
+        catch (e2) { return null; }
+    }
+    if (pick.mask) {
+        try { maskBand = (await pick.mask.image.readRasters({ window: [px0, py0, px1, py1] }))[0]; }
+        catch (e) { maskBand = null; }
+    }
+    const rw = px1 - px0, rh = py1 - py0;
+    const nb = raster.length;
+    const sixteen = raster[0] instanceof Uint16Array || raster[0] instanceof Int16Array;
+    const shift = sixteen ? 8 : 0;
+
+    // 4) 출력 픽셀마다 제어격자를 보간해 소스 좌표를 얻고 최근접 샘플
+    const rgba = Buffer.alloc(256 * 256 * 4);
+    let any = false;
+    for (let py = 0; py < 256; py++) {
+        const fj = py / 256 * G, j0 = Math.min(G - 1, Math.floor(fj)), tj = fj - j0;
+        for (let px = 0; px < 256; px++) {
+            const fi = px / 256 * G, i0 = Math.min(G - 1, Math.floor(fi)), ti = fi - i0;
+            const a = j0 * (G + 1) + i0, b = a + 1, c = a + (G + 1), d = c + 1;
+            const sx = (gx[a] * (1 - ti) + gx[b] * ti) * (1 - tj) + (gx[c] * (1 - ti) + gx[d] * ti) * tj;
+            const sy = (gy[a] * (1 - ti) + gy[b] * ti) * (1 - tj) + (gy[c] * (1 - ti) + gy[d] * ti) * tj;
+            if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+            const ix = Math.round((sx - bx0) / resX - 0.5) - px0;
+            const iy = Math.round((by1 - sy) / resY - 0.5) - py0;
+            if (ix < 0 || iy < 0 || ix >= rw || iy >= rh) continue;
+            const si = iy * rw + ix;
+            let r, g, bl, al = 255;
+            if (nb >= 3) {
+                r = raster[0][si] >> shift; g = raster[1][si] >> shift; bl = raster[2][si] >> shift;
+                if (nb >= 4) al = raster[3][si] >> shift;
+            } else {
+                r = g = bl = raster[0][si] >> shift;
+            }
+            // GDAL 내부 마스크가 곧 알파다. **1비트로 저장돼 0/1로 읽히므로** 0/255로 펴 준다
+            // (그대로 쓰면 알파 1 = 거의 투명한 타일이 된다, 실측).
+            if (maskBand) al = maskBand[si] ? 255 : 0;
+            if (al === 0) continue;
+            // 알파도 마스크도 없으면 완전한 검정을 nodata로 본다(jpg 타일과 같은 규칙)
+            if (nb < 4 && !maskBand && r + g + bl <= JPEG_NODATA_MAX_SUM) continue;
+            const o = (py * 256 + px) * 4;
+            rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = bl; rgba[o + 3] = al;
             any = true;
         }
     }
@@ -1658,6 +1866,7 @@ ipcMain.handle('get-local-file-url', async (event, filePath) => {
  * 타일은 요청이 올 때마다 생성되므로 사전 변환이 없다.
  *   kind 'xdjpg'  : XDWorld 배치의 jpg 타일 -> png 변환
  *   kind 'xddds'  : XDWorld 배치의 dds 타일 -> png 변환(DXT1/3/5·무압축)
+ *   kind 'cog'    : GeoTIFF(COG) 한 장 -> 요청 단위로 잘라 png (proj4로 재투영)
  *   kind 'cesium' : EPSG:3857 피라미드 -> EPSG:4326 재투영
  */
 ipcMain.handle('register-image-source', async (event, opts) => {
@@ -1673,7 +1882,15 @@ ipcMain.handle('register-image-source', async (event, opts) => {
         cache: new Map()      // 출력 png 캐시
     };
     let info = null;
-    if (opts.kind === 'cesium') {
+    if (opts.kind === 'cog') {
+        if (!opts.file || !fs.existsSync(opts.file)) return { error: '파일을 찾을 수 없습니다: ' + opts.file };
+        try { src.cog = await openCog(path.normalize(opts.file)); }
+        catch (e) { console.warn(`[register-image-source] ${opts.file}: ${e.message}`); return { error: e.message }; }
+        info = src.cog.info;
+        if (!info.tiled || info.overviews === 0) {
+            console.warn(`[cog] ${path.basename(opts.file)}: 내부 타일/오버뷰가 없어 줌아웃이 느립니다(COG 변환 권장)`);
+        }
+    } else if (opts.kind === 'cesium') {
         src.getSrc = makeTileCache(src.srcDir, src.scheme, src.ext);
     } else if (opts.kind === 'demdir') {
         // 폴더 DEM도 서버를 거치게 해 배율(수직 과장)·합성이 되도록
