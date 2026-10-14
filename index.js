@@ -34,16 +34,24 @@ const iconv = require('iconv-lite');
 let mainWindow;
 let splash;
 
-// 실행 인자(argv)에서 "layer.meta" 파일 경로만 추출 (다른 .meta는 무시)
-function getMetaPathFromArgv(argv) {
-    for (const arg of argv) {
-        if (typeof arg === 'string'
-            && path.basename(arg).toLowerCase() === 'layer.meta'
-            && fs.existsSync(arg)) {
-            return arg;
-        }
+// 실행 인자(argv)에서 **열 수 있는 대상**을 모두 추출한다.
+// 드래그앤드롭으로 받던 것과 같은 것을 명령줄로도 받는다 — 파일(layer.meta·tileset.json·tif·shp·
+// gpkg/sdb·geojson…), **폴더**(타일 피라미드), http(s) URL. 다른 변환기가 산출물 경로를 그대로
+// 넘겨 뷰어를 띄우는 용도다(terra-gen `--dst` 폴더 등).
+//   XDViewer.exe "D:\tiles\out"  ·  XDViewer.exe out\layer.meta  ·  XDViewer.exe https://…/layer.meta
+// 전자서명·Electron 자체 플래그(-- 로 시작)와 앱 경로('.')는 건너뛴다.
+function getOpenTargetsFromArgv(argv) {
+    const out = [];
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (typeof arg !== 'string' || !arg) continue;
+        if (i === 0) continue;                       // 실행 파일 자신
+        if (arg.startsWith('-')) continue;           // --inspect, --user-data-dir=… 등
+        if (arg === '.' || arg === './') continue;   // 개발 실행(`electron .`)
+        if (/^https?:\/\//i.test(arg)) { out.push(arg); continue; }
+        try { if (fs.existsSync(arg)) out.push(path.resolve(arg)); } catch (e) { /* 이상한 인자 */ }
     }
-    return null;
+    return out;
 }
 
 // 렌더러로 파일 경로 전달 (드래그앤드롭과 동일 경로로 로딩됨)
@@ -1941,12 +1949,12 @@ function createWindow() {
 
     mainWindow.loadURL(`http://127.0.0.1:${localFileServerPort}/index.html`);
 
-    // 앱이 꺼진 상태에서 layer.meta 더블클릭으로 실행된 경우, 경로를 렌더러에 전달
+    // 앱이 꺼진 상태에서 파일 더블클릭·명령줄 인자로 실행된 경우 대상을 렌더러에 전달
     // (렌더러는 엔진 준비 전까지 큐에 보관 후 처리)
-    const initialFile = getMetaPathFromArgv(process.argv);
-    if (initialFile) {
+    const initialTargets = getOpenTargetsFromArgv(process.argv);
+    if (initialTargets.length) {
         mainWindow.webContents.once('did-finish-load', () => {
-            sendFileToRenderer(initialFile);
+            for (const t of initialTargets) sendFileToRenderer(t);
         });
     }
 
@@ -2004,8 +2012,8 @@ if (!gotTheLock) {
             if (mainWindow.isMinimized()) mainWindow.restore();
             mainWindow.focus();
         }
-        const filePath = getMetaPathFromArgv(argv);
-        if (filePath) sendFileToRenderer(filePath);
+        // 이미 떠 있는 창에 넘긴다(단일 인스턴스) — 두 번째 실행의 인자를 그대로 연다
+        for (const t of getOpenTargetsFromArgv(argv)) sendFileToRenderer(t);
     });
 }
 

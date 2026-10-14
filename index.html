@@ -4758,7 +4758,19 @@
         function flushPendingFilePaths() {
             engineReady = true;
             while (pendingFilePaths.length > 0) {
-                processFilePath(pendingFilePaths.shift());
+                openDroppedTarget(pendingFilePaths.shift());
+            }
+        }
+
+        // 메인에서 넘어온 대상(명령줄 인자 · 파일 더블클릭)을 드롭과 같은 길로 연다.
+        // 파일뿐 아니라 **폴더**(타일 피라미드)와 **http(s) URL**도 올 수 있어 loadFromInput을 쓴다
+        // — processFilePath는 파일만 다룬다.
+        function openDroppedTarget(target) {
+            try {
+                if (typeof loadFromInput === 'function') loadFromInput(String(target));
+                else processFilePath(target);
+            } catch (e) {
+                console.warn('인자로 받은 대상을 열지 못했습니다:', target, e.message);
             }
         }
 
@@ -4770,7 +4782,7 @@
             }
             filePaths.forEach((fp) => {
                 if (engineReady) {
-                    processFilePath(fp);
+                    openDroppedTarget(fp);
                 } else {
                     pendingFilePaths.push(fp);
                 }
