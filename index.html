@@ -5994,6 +5994,10 @@
             });
         }
 
+        // **벡터 레이어 기본 가시거리는 3,000m다**(실측 `getMaxDistance()`=3000) — 조금만 멀어져도
+        // 점·선·면이 통째로 사라진다. 엔진이 값을 그대로 받으므로(1억까지 왕복 확인) 사실상 무제한으로 둔다.
+        const VECTOR_MAX_DISTANCE = 100000000;
+
         // altitude: 숫자(해발 m) 또는 'terrain'(피처마다 그 자리 지형 높이 + 2m).
         // GeoJSON 드롭은 종전대로 0, 셰이프파일은 'terrain' 으로 부른다.
         function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false, sourcePath = '', altitude = 0.0) {
@@ -6012,7 +6016,7 @@
                 // **벡터 레이어의 기본 가시거리는 3,000m다**(실측: getMaxDistance()=3000) — 그 위로
                 // 올라가면 점·선·면이 통째로 사라진다. 면이 "안 그려진다"로 보이던 것의 정체다.
                 const setFarVisible = (l) => {
-                    try { l.setMinDistance(0); l.setMaxDistance(100000000); } catch (e) { /* 구버전 엔진 */ }
+                    try { l.setMinDistance(0); l.setMaxDistance(VECTOR_MAX_DISTANCE); } catch (e) { /* 구버전 엔진 */ }
                 };
                 switch (type) {
                     case "Point":
@@ -6162,6 +6166,9 @@
                     const layerList = new Module.JSLayerList(true);
                     layer = layerList.createLayer(originalLayerName, layerType);
                     layer.setVisible(checkbox.checked);
+                    // **다시 만든 레이어는 가시거리가 기본값(3,000m)으로 돌아간다** — 색·투명도를
+                    // 한 번 바꾸면 조금만 멀어져도 안 보이던 원인이다(실측).
+                    try { layer.setMinDistance(0); layer.setMaxDistance(VECTOR_MAX_DISTANCE); } catch (e) { /* 구버전 엔진 */ }
                     createFunction();
                     layer.rebuildObjectLayer();
                 }

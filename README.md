@@ -1,5 +1,5 @@
 # 🎯 XDViewer
-[![Version](https://img.shields.io/badge/Version-1.0.6-orange)](package.json)
+[![Version](https://img.shields.io/badge/Version-1.0.7-orange)](package.json)
 [![Node.js](https://img.shields.io/badge/Node.js-v22-brightgreen)](https://nodejs.org/)
 [![Electron](https://img.shields.io/badge/Electron-v37-blue)](https://www.electronjs.org/)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
@@ -186,6 +186,15 @@ $ npx electron-builder --publish never   # GitHub 업로드 없이 로컬 빌드
 - 🧭 GeoJSON / CSV(위경도 포인트), 🧊 glTF / 3DS 모델
 
 ## 📦 7. **변경 이력**
+- **1.0.7** (2026-10-14)
+  - OSM 배경지도: 벡터타일 실시간 렌더(스타일 13종·지형 음영), 래스터 스타일 2종, 구글·ArcMap 복원
+  - 지명·POI·도로명·산봉우리 라벨 오버레이, 배경에 맞는 라벨 테마
+  - 건물 표시 4모드(없음/압출/심플/텍스처), 파사드 아틀라스(ktx2) 적용
+  - COG(GeoTIFF) 드롭 로딩, COG가 아니면 변환 후 열기, DEM tif는 지형으로
+  - 셰이프파일(.shp) 드롭 로딩: 점·선·면, .prj 좌표계, 없으면 선택창+미리보기
+  - DDS(DXT) 영상 타일 로딩
+  - 배경 지형 선택(basemap 5m DEM·ETOPO_2022·VWorld)
+  - 레이어 원본 경로·URL 표시, WebGL 컨텍스트 손실 안내
 - **1.0.6** (2026-09-22)
   - 엔진 버전 선택: 설정 패널에서 공식 배포 버전을 고르면 워커도 같은 버전으로 자동 교체
   - 우주 배경(별상자): 줌아웃하면 지구본 뒤로 별하늘. 텍스처를 앱에 동봉해 오프라인에서도 표시
