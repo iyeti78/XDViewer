@@ -151,6 +151,11 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateDemColor: (id, opts) => ipcRenderer.invoke('update-dem-color', id, opts),
   setDemUpsample: (levels) => ipcRenderer.invoke('set-dem-upsample', levels),
   clearTileCaches: () => ipcRenderer.invoke('clear-tile-caches'),
+  // COG 변환(설치된 GDAL을 찾아 쓴다)
+  findGdal: () => ipcRenderer.invoke('find-gdal'),
+  pickGdal: () => ipcRenderer.invoke('pick-gdal'),
+  convertToCog: (file) => ipcRenderer.invoke('convert-to-cog', file),
+  onCogProgress: (cb) => ipcRenderer.on('cog-progress', (_e, d) => cb(d)),
   // URL 텍스트 받기 (렌더러 fetch는 file:// 출처라 CORS에 막힐 수 있어 메인에서 받는다)
   fetchText: (url) => ipcRenderer.invoke('fetch-text', url)
 

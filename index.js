@@ -848,6 +848,103 @@ async function renderCogTile(src, L, idx, idy) {
     return any ? encodePng(256, 256, 6, rgba) : null;
 }
 
+// ============ COG 변환 (설치된 GDAL 빌려 쓰기) ============
+//
+// 오버뷰·내부타일이 없는 tif는 줌아웃 한 장에 수 초가 걸린다(실측 3,652ms). 그래서 드롭할 때
+// COG로 바꿔서 열 수 있게 한다. 변환은 **이미 설치된 GDAL**을 찾아 쓴다 — 앱에 동봉하면
+// 설치본이 100MB쯤 커지고, 사내 PC에는 QGIS가 깔려 있는 경우가 많다(사용자 지시 2026-10-14).
+// 설정은 실제 서비스와 같게 JPEG 품질 85 · 256 블록 · 평균 리샘플 오버뷰.
+let gdalTranslatePath = null;           // 한 번 찾으면 기억한다
+
+function findGdalTranslate() {
+    if (gdalTranslatePath && fs.existsSync(gdalTranslatePath)) return gdalTranslatePath;
+    const names = process.platform === 'win32' ? ['gdal_translate.exe'] : ['gdal_translate'];
+    const roots = [];
+    if (process.platform === 'win32') {
+        for (const base of ['C:/Program Files', 'C:/Program Files (x86)']) {
+            let dirs = [];
+            try { dirs = fs.readdirSync(base); } catch (e) { dirs = []; }
+            for (const d of dirs) {
+                if (/^QGIS/i.test(d) || /^GDAL/i.test(d)) roots.push(path.join(base, d, 'bin'), path.join(base, d));
+            }
+        }
+        roots.push('C:/OSGeo4W/bin', 'C:/OSGeo4W64/bin');
+    } else {
+        roots.push('/usr/bin', '/usr/local/bin', '/opt/homebrew/bin');
+    }
+    for (const r of roots) {
+        for (const n of names) {
+            const f = path.join(r, n);
+            if (fs.existsSync(f)) { gdalTranslatePath = f; return f; }
+        }
+    }
+    // PATH 에 있으면 그것도 받아들인다
+    try {
+        const which = process.platform === 'win32' ? 'where' : 'which';
+        const out = require('child_process').execFileSync(which, [names[0]], { encoding: 'utf8' }).split(/\r?\n/)[0].trim();
+        if (out && fs.existsSync(out)) { gdalTranslatePath = out; return out; }
+    } catch (e) { /* 없음 */ }
+    return null;
+}
+
+ipcMain.handle('find-gdal', () => findGdalTranslate());
+
+ipcMain.handle('pick-gdal', async () => {
+    const r = await dialog.showOpenDialog({
+        title: 'gdal_translate 실행 파일을 고르세요',
+        properties: ['openFile'],
+        filters: process.platform === 'win32' ? [{ name: 'gdal_translate', extensions: ['exe'] }] : []
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    gdalTranslatePath = r.filePaths[0];
+    return gdalTranslatePath;
+});
+
+/** 원본 tif -> 같은 폴더의 <이름>_cog.tif. 진행률은 'cog-progress'로 보낸다. */
+ipcMain.handle('convert-to-cog', async (event, file) => {
+    const exe = findGdalTranslate();
+    if (!exe) return { error: 'gdal_translate를 찾지 못했습니다' };
+    if (!fs.existsSync(file)) return { error: '파일이 없습니다: ' + file };
+    const out = path.join(path.dirname(file), path.basename(file).replace(/\.tiff?$/i, '') + '_cog.tif');
+    if (fs.existsSync(out)) return { path: out, reused: true };
+
+    // 알파가 있으면 RGB + 내부 마스크로 나눠 넣는다(JPEG는 4밴드를 못 받는다)
+    let bands = 3;
+    try {
+        const { fromFile } = require('geotiff');
+        const t = await fromFile(file);
+        bands = (await t.getImage(0)).getSamplesPerPixel();
+    } catch (e) { /* 모르면 3밴드로 */ }
+    const args = ['-of', 'COG'];
+    if (bands >= 4) args.push('-b', '1', '-b', '2', '-b', '3', '-mask', '4');
+    args.push('-co', 'COMPRESS=JPEG', '-co', 'QUALITY=85', '-co', 'BLOCKSIZE=256',
+        '-co', 'OVERVIEW_RESAMPLING=AVERAGE', '-co', 'BIGTIFF=IF_SAFER', file, out);
+
+    return await new Promise((resolve) => {
+        const t0 = Date.now();
+        const ps = require('child_process').spawn(exe, args, { windowsHide: true });
+        let err = '';
+        // gdal_translate 는 `0...10...20...100 - done.` 를 흘린다 — 마지막 숫자가 진행률
+        const onOut = (buf) => {
+            const m = String(buf).match(/(\d+)(?!.*\d)/);
+            if (m) { try { event.sender.send('cog-progress', { file, percent: Math.min(100, Number(m[1])) }); } catch (e) { /* 창이 닫힘 */ } }
+        };
+        ps.stdout.on('data', onOut);
+        ps.stderr.on('data', (b) => { err += String(b); onOut(b); });
+        ps.on('error', (e) => resolve({ error: e.message }));
+        ps.on('close', (code) => {
+            if (code === 0 && fs.existsSync(out)) {
+                const size = fs.statSync(out).size, src = fs.statSync(file).size;
+                console.log(`[cog] ${path.basename(out)} ${src}B -> ${size}B (${Math.round((Date.now() - t0) / 100) / 10}s)`);
+                resolve({ path: out, bytes: size, srcBytes: src, ms: Date.now() - t0 });
+            } else {
+                try { if (fs.existsSync(out)) fs.unlinkSync(out); } catch (e) { /* 무시 */ }
+                resolve({ error: (err.trim().split(/\r?\n/).pop() || `gdal_translate 종료 코드 ${code}`) });
+            }
+        });
+    });
+});
+
 // ============ 지형 타일 폴백 (상위 레벨에서 잘라 만들기) ============
 //
 // terra-gen 전구 DEM은 바다처럼 평탄한 곳의 상세 레벨(8+) 타일을 생략한다. 엔진은 옆 타일(육지)은 받고
