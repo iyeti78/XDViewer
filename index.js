@@ -956,6 +956,169 @@ async function renderCogDemTile(src, L, idx, idy) {
     return zlib.gzipSync(Buffer.from(grid.buffer));
 }
 
+// ============ 셰이프파일(.shp) ============
+//
+// `shapefile` 로 .shp + .dbf 를 GeoJSON 피처로 읽고, 좌표계는 **.prj(WKT)를 proj4에 그대로 넘긴다**
+// (proj4가 WKT1을 파싱한다 — 실측: 한국 TM WKT도 그대로 통함). .prj가 없으면 후보 좌표계마다
+// 데이터가 어디에 떨어지는지 계산해 돌려주고, 렌더러가 고르게 한다(미리보기 포함).
+// 문자 인코딩은 .cpg 를 따르고 없으면 UTF-8 → 깨지면 EUC-KR 로 한 번 더 읽는다(국내 데이터 다수).
+const SHP_CRS_CANDIDATES = [
+    { epsg: 5186, label: 'EPSG:5186 중부원점(GRS80, m)' },
+    { epsg: 5187, label: 'EPSG:5187 동부원점(GRS80, m)' },
+    { epsg: 5185, label: 'EPSG:5185 서부원점(GRS80, m)' },
+    { epsg: 5188, label: 'EPSG:5188 동해원점(GRS80, m)' },
+    { epsg: 5179, label: 'EPSG:5179 UTM-K(GRS80, m)' },
+    { epsg: 5174, label: 'EPSG:5174 중부원점(Bessel, m)' },
+    { epsg: 5173, label: 'EPSG:5173 서부원점(Bessel, m)' },
+    { epsg: 5176, label: 'EPSG:5176 동부원점(Bessel, m)' },
+    { epsg: 32652, label: 'EPSG:32652 UTM 52N' },
+    { epsg: 32651, label: 'EPSG:32651 UTM 51N' },
+    { epsg: 3857, label: 'EPSG:3857 웹 메르카토르' },
+    { epsg: 4326, label: 'EPSG:4326 경위도(변환 없음)' }
+];
+
+function shpSidecars(file) {
+    const base = file.replace(/\.shp$/i, '');
+    const pick = (ext) => {
+        for (const e of [ext, ext.toUpperCase()]) { if (fs.existsSync(base + e)) return base + e; }
+        return null;
+    };
+    return { dbf: pick('.dbf'), prj: pick('.prj'), cpg: pick('.cpg') };
+}
+
+/** 피처 좌표를 제자리에서 변환한다(깊이 상관없이 [x,y] 쌍까지 내려간다) */
+function mapCoords(co, fn) {
+    if (typeof co[0] === 'number') { const [x, y] = fn(co[0], co[1]); return co.length > 2 ? [x, y, co[2]] : [x, y]; }
+    return co.map((c) => mapCoords(c, fn));
+}
+
+function geomBbox(geom, bbox) {
+    const walk = (co) => {
+        if (typeof co[0] === 'number') {
+            if (co[0] < bbox[0]) bbox[0] = co[0];
+            if (co[1] < bbox[1]) bbox[1] = co[1];
+            if (co[0] > bbox[2]) bbox[2] = co[0];
+            if (co[1] > bbox[3]) bbox[3] = co[1];
+            return;
+        }
+        for (const c of co) walk(c);
+    };
+    if (geom && geom.coordinates) walk(geom.coordinates);
+}
+
+/**
+ * 폴리곤 외곽링을 **반시계(CCW)로 맞춘다.**
+ * 셰이프파일은 규격상 외곽링이 **시계방향(CW)**인데, 엔진은 그 상태로 주면 면을 그리지 않는다
+ * (실측: 같은 좌표를 CCW로 뒤집으면 바로 보인다. GeoJSON 규격도 외곽링은 CCW다).
+ * 내부 링(구멍)은 렌더러가 무시하므로 건드리지 않는다.
+ */
+function ringArea(r) {
+    let s = 0;
+    for (let i = 0; i < r.length - 1; i++) s += (r[i + 1][0] - r[i][0]) * (r[i + 1][1] + r[i][1]);
+    return s;
+}
+function ensureCcw(geometry) {
+    if (!geometry || !geometry.coordinates) return geometry;
+    const fix = (poly) => { if (poly[0] && poly[0].length > 3 && ringArea(poly[0]) > 0) poly[0] = poly[0].slice().reverse(); return poly; };
+    if (geometry.type === 'Polygon') geometry.coordinates = fix(geometry.coordinates);
+    else if (geometry.type === 'MultiPolygon') geometry.coordinates = geometry.coordinates.map(fix);
+    return geometry;
+}
+
+async function readShp(file, encoding) {
+    const shapefile = require('shapefile');
+    const { dbf } = shpSidecars(file);
+    const features = [];
+    const bbox = [Infinity, Infinity, -Infinity, -Infinity];
+    const src = await shapefile.open(file, dbf, { encoding });
+    for (;;) {
+        const r = await src.read();
+        if (r.done) break;
+        if (!r.value || !r.value.geometry) continue;
+        features.push(r.value);
+        geomBbox(r.value.geometry, bbox);
+    }
+    return { features, bbox };
+}
+
+/**
+ * .shp 읽기. crs(EPSG 번호)를 주면 그걸로, 없으면 .prj 로 변환해 EPSG:4326 GeoJSON을 돌려준다.
+ * .prj 도 crs 도 없으면 `needCrs`와 후보별 착지 지점을 돌려준다.
+ * sample 을 주면 그 개수만큼만 추려 보낸다(좌표계 고를 때 미리보기용).
+ */
+ipcMain.handle('read-shapefile', async (event, opts) => {
+    const file = path.normalize(opts.file);
+    if (!fs.existsSync(file)) return { error: '파일이 없습니다: ' + file };
+    const { prj } = shpSidecars(file);
+
+    let read;
+    try {
+        let enc = 'utf-8';
+        const { cpg } = shpSidecars(file);
+        if (cpg) {
+            const c = fs.readFileSync(cpg, 'utf8').trim().toLowerCase();
+            if (/949|euc|ks_c|korean/.test(c)) enc = 'euc-kr';
+        }
+        read = await readShp(file, enc);
+        // 속성에 깨진 글자가 있으면 EUC-KR 로 한 번 더(국내 shp 는 cpg 가 없는 경우가 많다)
+        const probe = JSON.stringify(read.features.slice(0, 20).map((f) => f.properties || {}));
+        if (enc === 'utf-8' && /\uFFFD/.test(probe)) read = await readShp(file, 'euc-kr');
+    } catch (e) {
+        return { error: e.message };
+    }
+    if (!read.features.length) return { error: '피처가 없습니다' };
+
+    const srcDef = opts.crs ? crsDef(Number(opts.crs)) : (prj ? fs.readFileSync(prj, 'utf8').trim() : null);
+    if (!srcDef) {
+        // 좌표계를 모른다 → 후보마다 데이터 중심이 어디로 가는지 계산해 돌려준다
+        const cx = (read.bbox[0] + read.bbox[2]) / 2, cy = (read.bbox[1] + read.bbox[3]) / 2;
+        const cands = [];
+        for (const c of SHP_CRS_CANDIDATES) {
+            const def = crsDef(c.epsg);
+            if (!def) continue;
+            try {
+                const t = proj4(def, 'EPSG:4326');
+                const [lon, lat] = t.forward([cx, cy]);
+                const [w, s] = t.forward([read.bbox[0], read.bbox[1]]);
+                const [e2, n] = t.forward([read.bbox[2], read.bbox[3]]);
+                if (!Number.isFinite(lon) || !Number.isFinite(lat) || Math.abs(lat) > 90) continue;
+                const korea = lon > 124 && lon < 132.5 && lat > 32.5 && lat < 39.5;
+                cands.push({
+                    epsg: c.epsg, label: c.label, lon: +lon.toFixed(6), lat: +lat.toFixed(6), korea,
+                    widthKm: +Math.abs((e2 - w) * 111.32 * Math.cos(lat * Math.PI / 180)).toFixed(2),
+                    heightKm: +Math.abs((n - s) * 110.57).toFixed(2)
+                });
+            } catch (e) { /* 이 후보는 못 씀 */ }
+        }
+        cands.sort((a, b) => (b.korea - a.korea));
+        return { needCrs: true, count: read.features.length, type: read.features[0].geometry.type, bbox: read.bbox, candidates: cands };
+    }
+
+    let feats = read.features;
+    if (opts.sample && feats.length > opts.sample) {
+        const step = Math.ceil(feats.length / opts.sample);
+        feats = feats.filter((_, i) => i % step === 0);
+    }
+    let out;
+    try {
+        const t = proj4(srcDef, 'EPSG:4326');
+        out = feats.map((f) => ({
+            type: 'Feature',
+            properties: opts.sample ? {} : (f.properties || {}),
+            geometry: ensureCcw({ type: f.geometry.type, coordinates: mapCoords(f.geometry.coordinates, (x, y) => t.forward([x, y])) })
+        }));
+    } catch (e) {
+        return { error: '좌표 변환 실패: ' + e.message };
+    }
+    const bbox = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const f of out) geomBbox(f.geometry, bbox);
+    return {
+        type: read.features[0].geometry.type, count: out.length, total: read.features.length,
+        bbox, prj: prj ? path.basename(prj) : null, epsg: opts.crs || null,
+        data: { type: 'FeatureCollection', features: out }
+    };
+});
+
 // ============ COG 변환 (설치된 GDAL 빌려 쓰기) ============
 //
 // 오버뷰·내부타일이 없는 tif는 줌아웃 한 장에 수 초가 걸린다(실측 3,652ms). 그래서 드롭할 때

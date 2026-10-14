@@ -4016,6 +4016,10 @@
                 loadCogLayer(filePath);
                 return;
             }
+            if (/\.shp$/i.test(filePath)) {
+                loadShapefileLayer(filePath);
+                return;
+            }
             if (false) {
                 window.electronAPI.parseTIFHeader(filePath)
                 .then(info => {
@@ -4631,6 +4635,108 @@
             });
         }
 
+        /**
+         * 셰이프파일(.shp) 로드. 점·선·면은 geometry type 그대로 기존 GeoJSON 경로가 그린다.
+         * 좌표계는 .prj 를 쓰고, 없으면 후보를 고르게 한다(고를 때 미리보기로 실제 모양을 올려 준다).
+         */
+        async function loadShapefileLayer(filePath) {
+            filePath = filePath.replace(/\\/g, '/');
+            const name = filePath.split('/').pop().replace(/\.shp$/i, '');
+            let r = await window.electronAPI.readShapefile({ file: filePath });
+            if (r.error) { alert(`셰이프파일을 읽지 못했습니다.\n\n${filePath}\n\n${r.error}`); return; }
+
+            if (r.needCrs) {
+                const epsg = await askShapefileCrs(filePath, name, r);
+                if (!epsg) return;
+                r = await window.electronAPI.readShapefile({ file: filePath, crs: epsg });
+                if (r.error) { alert(`좌표 변환에 실패했습니다.\n\n${r.error}`); return; }
+            }
+            const [w, s2, e, n] = r.bbox;
+            console.log(`셰이프파일: ${name} (${r.type}, ${r.count}건, ` +
+                        `좌표계 ${r.prj ? r.prj : 'EPSG:' + r.epsg}) 범위 ${w.toFixed(5)},${s2.toFixed(5)} ~ ${e.toFixed(5)},${n.toFixed(5)}`);
+            // **카메라를 먼저 옮기고 지형이 올 때까지 기다린다.** 면·선을 고도 0으로 만들면
+            // 산지에서 땅속에 묻혀 안 보인다(실측) → 피처마다 그 자리 지형 높이에 올리는데,
+            // 지형 타일이 아직 없으면 높이가 0으로 읽힌다.
+            try {
+                const span = Math.max(e - w, n - s2);
+                Module.getViewCamera().move(new Module.JSVector3D((w + e) / 2, (s2 + n) / 2,
+                    Math.max(500, span * 111000 * 1.6)), 89.9, 0, 0);
+                Module.XDRenderData();
+            } catch (err) { /* 무시 */ }
+            await new Promise((ok) => setTimeout(ok, 1500));
+            loadGeojsonLayerFromData(name, r.type, r.data, false, filePath, 'terrain');
+        }
+
+        /** .prj 가 없을 때 좌표계를 고르는 창. 후보마다 착지 지점을 보여 주고, 미리보기로 실제 모양을 올린다. */
+        function askShapefileCrs(filePath, name, info) {
+            return new Promise((resolve) => {
+                let previewName = null;
+                const clearPreview = () => {
+                    if (!previewName) return;
+                    try { Module.XDEMapRemoveLayer(previewName); } catch (e) { /* 무시 */ }
+                    document.querySelectorAll('#interface .layer-item, #interface .layer-item-container').forEach((el) => {
+                        const sp = el.querySelector('span');
+                        if (sp && sp.textContent === previewName) el.remove();
+                    });
+                    previewName = null;
+                };
+                const back = document.createElement('div');
+                back.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99998;display:flex;align-items:center;justify-content:center';
+                const box = document.createElement('div');
+                box.style.cssText = 'background:#2d2d2d;color:#eee;border:1px solid #555;border-radius:6px;padding:18px 22px;' +
+                    'font-size:13px;line-height:1.7;min-width:460px;box-shadow:0 6px 24px rgba(0,0,0,.5)';
+                box.innerHTML = `<b>좌표계를 알 수 없습니다</b><br><span style="color:#bbb">${name}.shp — .prj 파일이 없습니다</span><br>` +
+                    `<span style="color:#bbb">${info.type} ${info.count}건 · 원본 범위 ` +
+                    `${info.bbox[0].toFixed(1)}, ${info.bbox[1].toFixed(1)} ~ ${info.bbox[2].toFixed(1)}, ${info.bbox[3].toFixed(1)}</span><br><br>`;
+                const sel = document.createElement('select');
+                sel.className = 'settings-select';
+                sel.style.cssText = 'width:100%;margin-bottom:8px';
+                for (const c of info.candidates) {
+                    const o = document.createElement('option');
+                    o.value = String(c.epsg);
+                    o.textContent = `${c.korea ? '◉ ' : '  '}${c.label}`;
+                    sel.appendChild(o);
+                }
+                const detail = document.createElement('div');
+                detail.style.cssText = 'color:#bbb;margin-bottom:10px;min-height:38px';
+                const show = () => {
+                    const c = info.candidates.find((x) => String(x.epsg) === sel.value);
+                    detail.innerHTML = c ? `중심 <b>${c.lon}, ${c.lat}</b> · 크기 ${c.widthKm} × ${c.heightKm} km` +
+                        (c.korea ? ' <span style="color:#6c6">— 한국 범위</span>' : ' <span style="color:#c66">— 한국 밖</span>') : '';
+                };
+                sel.onchange = show; show();
+                const row = document.createElement('div');
+                row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end';
+                const mk = (t) => { const b = document.createElement('button'); b.textContent = t; b.style.cssText = 'padding:5px 14px;cursor:pointer'; return b; };
+                const btnPrev = mk('미리보기'), btnOk = mk('이 좌표계로 열기'), btnCancel = mk('취소');
+                row.append(btnCancel, btnPrev, btnOk);
+                box.append(sel, detail, row);
+                back.appendChild(box);
+                document.body.appendChild(back);
+
+                btnPrev.onclick = async () => {
+                    btnPrev.disabled = true; btnPrev.textContent = '불러오는 중…';
+                    clearPreview();
+                    const p = await window.electronAPI.readShapefile({ file: filePath, crs: Number(sel.value), sample: 400 });
+                    btnPrev.disabled = false; btnPrev.textContent = '미리보기';
+                    if (p.error || !p.data) { detail.innerHTML += `<br><span style="color:#c66">미리보기 실패: ${p.error || '데이터 없음'}</span>`; return; }
+                    previewName = `${name} (미리보기)`;
+                    back.style.background = 'transparent';      // 지도를 볼 수 있게 잠깐 비운다
+                    box.style.opacity = '0.92';
+                    loadGeojsonLayerFromData(previewName, p.type, p.data, true, filePath);
+                    const [w, s2, e, n] = p.bbox;
+                    try {
+                        const span = Math.max(e - w, n - s2);
+                        Module.getViewCamera().move(new Module.JSVector3D((w + e) / 2, (s2 + n) / 2,
+                            Math.max(500, span * 111000 * 1.8)), 89.9, 0, 0);
+                        Module.XDRenderData();
+                    } catch (err) { /* 무시 */ }
+                };
+                btnOk.onclick = () => { clearPreview(); back.remove(); resolve(Number(sel.value)); };
+                btnCancel.onclick = () => { clearPreview(); back.remove(); resolve(null); };
+            });
+        }
+
         // 드롭된 폴더 처리: layer.meta / tileset.json / 영상 타일 피라미드
         function processDroppedFolder(dirPath) {
             dirPath = dirPath.replace(/\\/g, '/');
@@ -4812,7 +4918,7 @@
 
         // 파일 확장자 검증 함수
         function isValidFileType(filePath) {
-            const validExtensions = ['.geojson', '.meta', '.las', '.tif', '.tiff', '.csv', '.glb', '.gltf', '.3ds', '.gpkg', '.sdb', '.sqlite'];
+            const validExtensions = ['.geojson', '.meta', '.las', '.tif', '.tiff', '.csv', '.glb', '.gltf', '.3ds', '.gpkg', '.sdb', '.sqlite', '.shp'];
             const fileName = filePath.toLowerCase();
 
             // tileset.json / layer.json 체크
@@ -5241,7 +5347,7 @@
                     if (geometry.type === "LineString") {
                         partList.addItem(geometry.coordinates.length);
                         geometry.coordinates.forEach(coord => {
-                            const x = coord[0], y = coord[1], z = coord[2] ?? altitude;
+                            const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(altitude, x, y);
                             vertexList.push(new Module.JSVector3D(x, y, z + 1.5));
                         });
                     }
@@ -5249,7 +5355,7 @@
                         for (const part of geometry.coordinates) {
                             partList.add(part.length);
                             for (const coord of part) {
-                                const x = coord[0], y = coord[1], z = coord[2] ?? altitude;
+                                const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(altitude, x, y);
                                 vertexList.push(new Module.JSVector3D(x, y, z + 1.5));
                             }
                         }
@@ -5264,6 +5370,7 @@
                     // JSColor는 ARGB 순서: (Alpha, Red, Green, Blue)
                     style.setColor(new Module.JSColor(alpha, rgb[0], rgb[1], rgb[2]));
                     line.setStyle(style);
+                    if (altitude === DRAPE) drapeObject(line);      // 선도 지형 위에 그대로
 
                     line.setPartCoordinates(vertexList, partList);
                     layer.addObject(line, 0);
@@ -5274,6 +5381,33 @@
             layer.rebuildObjectLayer();
         }
 
+        /**
+         * 피처를 지형 위에 올릴 높이. `altitude`가 'terrain'이면 그 피처 첫 좌표 부근의
+         * 지형 높이 + 여유를 쓴다 — 고도 0으로 만들면 산지에서 땅속에 묻혀 안 보인다(실측).
+         * 지형 타일이 아직 안 왔으면 0이 나오므로 호출 전에 카메라를 옮기고 잠깐 기다린다.
+         */
+        // altitude가 'terrain'이면 **엔진이 지형 텍스처에 직접 그린다**(`setRenderToTexture(true)`).
+        // 고도를 계산해 띄우는 것보다 낫다 — 비탈·능선을 그대로 타고, 지형 일부라 거리 컷오프도 없다
+        // (실측: 9km 상공에서도 그대로 보인다). 면·선에만 있고 점에는 없다.
+        const DRAPE = 'terrain';
+        function drapeObject(obj) {
+            try { if (typeof obj.setRenderToTexture === 'function') obj.setRenderToTexture(true); }
+            catch (e) { /* 구버전 엔진 */ }
+        }
+        /** 지형에 직접 그릴 때는 높이가 의미 없다 → 0 */
+        function vertexAltitude(altitude, x, y) {
+            return altitude === DRAPE ? 0 : altitude;
+        }
+
+        function featureAltitude(altitude, geometry) {
+            if (altitude !== 'terrain') return altitude;
+            let c = geometry && geometry.coordinates;
+            while (Array.isArray(c) && Array.isArray(c[0])) c = c[0];
+            if (!Array.isArray(c) || !Number.isFinite(c[0])) return 0;
+            const h = terrainHeightAround(c[0], c[1]);
+            return (h === null ? 0 : h) + 2;        // 2m 띄워 z-파이팅 방지
+        }
+
         function createPolygonObjects(layer, features, altitude, color, strokeColor, fillTransparency = 0, strokeTransparency = 0) {
             for (let i = 0; i < features.length; i++) {
                 try {
@@ -5282,14 +5416,15 @@
                     if (!geometry || !geometry.coordinates) continue;
 
                     const id = feature.id || `GEOJSON_POLY_${i}`;
+                    const alt = altitude;        // 'terrain'이면 꼭짓점마다 createSinglePolygon이 푼다
 
                     if (geometry.type === "Polygon") {
-                        createSinglePolygon(id, geometry.coordinates, color, altitude, layer, strokeColor, fillTransparency, strokeTransparency);
+                        createSinglePolygon(id, geometry.coordinates, color, alt, layer, strokeColor, fillTransparency, strokeTransparency);
                     }
                     else if (geometry.type === "MultiPolygon") {
                         for (let j = 0; j < geometry.coordinates.length; j++) {
                             const partId = `${id}_part${j}`;
-                            createSinglePolygon(partId, geometry.coordinates[j], color, altitude, layer, strokeColor, fillTransparency, strokeTransparency);
+                            createSinglePolygon(partId, geometry.coordinates[j], color, alt, layer, strokeColor, fillTransparency, strokeTransparency);
                         }
                     }
                 } catch (e) {
@@ -5306,7 +5441,8 @@
             // 외곽선만 추가 (내부 링은 무시)
             const outerRing = rings[0];
             outerRing.forEach(coord => {
-                const x = coord[0], y = coord[1], z = coord[2] ?? altitude;
+                const x = coord[0], y = coord[1];
+                const z = coord[2] ?? vertexAltitude(altitude, x, y);
                 allVertices.add(new Module.JSVector3D(x, y, z + 1.5));
             });
 
@@ -5370,6 +5506,7 @@
 
             polygon.setStyle(style);
             polygon.setCoordinates(allVertices);
+            if (altitude === DRAPE) drapeObject(polygon);      // 지형 위에 그대로 입힌다
 
             layer.addObject(polygon, 0);
         }
@@ -5857,7 +5994,9 @@
             });
         }
 
-        function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false, sourcePath = '') {
+        // altitude: 숫자(해발 m) 또는 'terrain'(피처마다 그 자리 지형 높이 + 2m).
+        // GeoJSON 드롭은 종전대로 0, 셰이프파일은 'terrain' 으로 부른다.
+        function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false, sourcePath = '', altitude = 0.0) {
                 // SQLite에 GeoJSON 데이터 저장 (CSV에서 호출된 경우 skip)
                 if (!skipSqlImport && sqlReady && data.features) {
                     const sqlTable = importGeoJsonToSqlite(fileName, data.features);
@@ -5870,6 +6009,11 @@
 
                 const layerList = new Module.JSLayerList(true);
                 let layer = null;
+                // **벡터 레이어의 기본 가시거리는 3,000m다**(실측: getMaxDistance()=3000) — 그 위로
+                // 올라가면 점·선·면이 통째로 사라진다. 면이 "안 그려진다"로 보이던 것의 정체다.
+                const setFarVisible = (l) => {
+                    try { l.setMinDistance(0); l.setMaxDistance(100000000); } catch (e) { /* 구버전 엔진 */ }
+                };
                 switch (type) {
                     case "Point":
                         layer = layerList.createLayer(fileName, Module.ELT_3DPOINT);
@@ -5905,15 +6049,18 @@
 
                 switch (type) {
                     case "Point":
-                        createPointObjects(layer, data.features, 0.0, randomColor);
+                        setFarVisible(layer);
+                        createPointObjects(layer, data.features, altitude, randomColor);
                         break;
                     case "LineString":
                     case "MultiLineString":
-                        createLineObjects(layer, data.features, 0.0, randomColor, 3.0);
+                        setFarVisible(layer);
+                        createLineObjects(layer, data.features, altitude, randomColor, 3.0);
                         break;
                     case "Polygon":
                     case "MultiPolygon":
-                        createPolygonObjects(layer, data.features, 0.0, randomColor, strokeColor);
+                        setFarVisible(layer);
+                        createPolygonObjects(layer, data.features, altitude, randomColor, strokeColor);
                         // 단면도 분석용 폴리곤 데이터 저장
                         window.slicePolygonData = window.slicePolygonData || {};
                         window.slicePolygonData[fileName] = data.features;
@@ -6074,10 +6221,10 @@
 
                         recreateLayer(Module.ELT_3DPOINT, () => {
                             if (currentIconType === 'circle') {
-                                createPointObjects(layer, data.features, 0.0, newColor, null, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, newColor, null, currentPointSize);
                             } else {
                                 const iconUrl = createColoredIconUrl(currentIconType, e.target.value);
-                                createPointObjects(layer, data.features, 0.0, newColor, iconUrl, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, newColor, iconUrl, currentPointSize);
                             }
                         });
 
@@ -6099,11 +6246,11 @@
                         recreateLayer(Module.ELT_3DPOINT, () => {
                             if (currentIconType === 'circle') {
                                 console.log('기본 원형 아이콘 사용');
-                                createPointObjects(layer, data.features, 0.0, currentColor, null, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, currentColor, null, currentPointSize);
                             } else {
                                 const iconUrl = createColoredIconUrl(currentIconType, pointColorPicker.value);
                                 console.log('SVG 아이콘 URL:', iconUrl);
-                                createPointObjects(layer, data.features, 0.0, currentColor, iconUrl, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, currentColor, iconUrl, currentPointSize);
                             }
                         });
 
@@ -6124,10 +6271,10 @@
 
                         recreateLayer(Module.ELT_3DPOINT, () => {
                             if (currentIconType === 'circle') {
-                                createPointObjects(layer, data.features, 0.0, currentColor, null, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, currentColor, null, currentPointSize);
                             } else {
                                 const iconUrl = createColoredIconUrl(currentIconType, pointColorPicker.value);
-                                createPointObjects(layer, data.features, 0.0, currentColor, iconUrl, currentPointSize);
+                                createPointObjects(layer, data.features, altitude, currentColor, iconUrl, currentPointSize);
                             }
                         });
                     });
@@ -6154,7 +6301,7 @@
                         lineColorCode.textContent = e.target.value.toUpperCase();
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, 0.0, newColor, currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, altitude, newColor, currentLineWidth, currentLineTransparency);
                         });
 
                         updateIcon(1, newColor, currentLineTransparency);
@@ -6179,7 +6326,7 @@
                         currentLineWidth = parseFloat(e.target.value) || 3.0;
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, 0.0, hexToRgba(lineColorPicker.value), currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, altitude, hexToRgba(lineColorPicker.value), currentLineWidth, currentLineTransparency);
                         });
                     });
 
@@ -6199,7 +6346,7 @@
                         const currentColor = hexToRgba(lineColorPicker.value);
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, 0.0, currentColor, currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, altitude, currentColor, currentLineWidth, currentLineTransparency);
                         });
 
                         updateIcon(1, currentColor, currentLineTransparency);
@@ -6236,7 +6383,7 @@
                         console.log('newFillColor:', newFillColor, 'currentStrokeColor:', currentStrokeColor);
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, 0.0, newFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, altitude, newFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, newFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6259,7 +6406,7 @@
                         const currentStrokeColor = strokeColorPicker ? hexToRgba(strokeColorPicker.value) : strokeColor;
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, 0.0, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, altitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6287,7 +6434,7 @@
                         console.log('currentFillColor:', currentFillColor, 'newStrokeColor:', newStrokeColor);
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, 0.0, currentFillColor, newStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, altitude, currentFillColor, newStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, newStrokeColor, currentStrokeTransparency);
@@ -6310,7 +6457,7 @@
                         const currentStrokeColor = strokeColorPicker ? hexToRgba(strokeColorPicker.value) : strokeColor;
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, 0.0, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, altitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6559,10 +6706,10 @@
 
                                 recreateLayer(Module.ELT_3DPOINT, () => {
                                     if (newIconType === 'circle') {
-                                        createPointObjects(layer, data.features, 0.0, newPointColor, null, currentPointSize);
+                                        createPointObjects(layer, data.features, altitude, newPointColor, null, currentPointSize);
                                     } else {
                                         const iconUrl = createColoredIconUrl(newIconType, style.pointColor);
-                                        createPointObjects(layer, data.features, 0.0, newPointColor, iconUrl, currentPointSize);
+                                        createPointObjects(layer, data.features, altitude, newPointColor, iconUrl, currentPointSize);
                                     }
                                 });
 
@@ -6598,7 +6745,7 @@
                                 currentLineWidth = newLineWidth;
 
                                 recreateLayer(Module.ELT_3DLINE, () => {
-                                    createLineObjects(layer, data.features, 0.0, newLineColor, currentLineWidth, currentLineTransparency);
+                                    createLineObjects(layer, data.features, altitude, newLineColor, currentLineWidth, currentLineTransparency);
                                 });
                                 updateIcon(1, newLineColor, currentLineTransparency);
 
@@ -6625,7 +6772,7 @@
                                 currentStrokeTransparency = newStrokeOpacity;
 
                                 recreateLayer(Module.ELT_POLYHEDRON, () => {
-                                    createPolygonObjects(layer, data.features, 0.0, newFillColor, newStrokeColor, newFillOpacity, newStrokeOpacity);
+                                    createPolygonObjects(layer, data.features, altitude, newFillColor, newStrokeColor, newFillOpacity, newStrokeOpacity);
                                 });
                                 updateIcon(2, newFillColor, newFillOpacity, newStrokeColor, newStrokeOpacity);
 

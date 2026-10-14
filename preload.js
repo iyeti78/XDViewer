@@ -151,6 +151,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateDemColor: (id, opts) => ipcRenderer.invoke('update-dem-color', id, opts),
   setDemUpsample: (levels) => ipcRenderer.invoke('set-dem-upsample', levels),
   clearTileCaches: () => ipcRenderer.invoke('clear-tile-caches'),
+  // 셰이프파일 읽기(좌표계 변환은 메인에서 proj4로)
+  readShapefile: (opts) => ipcRenderer.invoke('read-shapefile', opts),
   // COG 변환(설치된 GDAL을 찾아 쓴다)
   findGdal: () => ipcRenderer.invoke('find-gdal'),
   pickGdal: () => ipcRenderer.invoke('pick-gdal'),
