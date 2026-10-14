@@ -484,10 +484,14 @@ function produceXdTile(src, L, idx, idy) {
         if (fmt === 'ktx2') return transcodeKtx2Buffer(blob);
         return blob;
     }
-    if (src.kind === 'xdjpg' || src.kind === 'xddds' || src.kind === 'xdktx2') {
-        const ext = src.kind === 'xddds' ? 'dds' : src.kind === 'xdktx2' ? 'ktx2' : (src.ext || 'jpg');
+    if (src.kind === 'xdjpg' || src.kind === 'xddds' || src.kind === 'xdktx2' || src.kind === 'xdraw') {
+        const ext = src.kind === 'xddds' ? 'dds' : src.kind === 'xdktx2' ? 'ktx2'
+            : src.kind === 'xdraw' ? (src.ext || 'png') : (src.ext || 'jpg');
         const file = findXdTileFile(src, L, idx, idy, ext);
         if (!file) return null;
+        // 'xdraw' = 변환 없이 그대로 전달. **앱이 http 출처라 엔진에 로컬 경로를 줄 수 없어서**
+        // (file:// 시절에는 됐다) png 타일도 이 서버를 거쳐 보낸다.
+        if (src.kind === 'xdraw') { try { return fs.readFileSync(file); } catch (e) { return null; } }
         if (src.kind === 'xdktx2') return transcodeKtx2Tile(file);     // Promise
         return src.kind === 'xddds' ? transcodeDdsTile(file) : transcodeJpgTile(file);
     }

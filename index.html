@@ -6941,9 +6941,12 @@
                         if (!opts.pathOverride && !/^https?:\/\//i.test(layerPath)
                             && (layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE' || layerType === 'ETLT_KTX2_IMAGE')) {
                             const tileExt = detectXdTileExt(layerPath, jsonData['level']['min']);
+                            // png 도 **그대로 전달하는 소스**(xdraw)를 물린다 — 앱이 http 출처라
+                            // 엔진에 로컬 폴더 경로를 주면 타일을 못 받는다(file:// 시절에는 됐다).
                             const conv = tileExt === 'dds' ? 'xddds'
                                 : tileExt === 'ktx2' ? 'xdktx2'
-                                : (tileExt === 'jpg' || tileExt === 'jpeg') ? 'xdjpg' : null;
+                                : (tileExt === 'jpg' || tileExt === 'jpeg') ? 'xdjpg'
+                                : tileExt === 'png' ? 'xdraw' : null;
                             if (conv) {
                                 const conv_src = await window.electronAPI.registerImageSource({ kind: conv, srcDir: layerPath, ext: tileExt });
                                 if (conv_src && conv_src.error) { alert(`영상 소스를 등록하지 못했습니다.\n\n${conv_src.error}`); return; }
