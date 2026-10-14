@@ -1,5 +1,27 @@
 const { app, BrowserWindow, ipcMain, dialog, session, nativeImage, net } = require('electron');
 const { autoUpdater } = require('electron-updater');
+
+// Windows 콘솔은 기본 코드페이지가 CP949(한국어)라 Node가 내보내는 UTF-8 바이트를 그대로 읽어
+// 한글 로그가 깨진다(실측: "오버뷰가 없어" → "?ㅻ쾭酉곌?"). 콘솔 코드페이지를 한 번 확인해
+// 65001(UTF-8)이 아니면 그 코드페이지로 인코딩해서 쓴다. 콘솔이 없는 실행(탐색기에서 더블클릭)
+// 이면 chcp가 실패하므로 그냥 기본 동작으로 둔다.
+if (process.platform === 'win32') {
+    try {
+        const out = require('child_process').execFileSync('chcp.com', { encoding: 'latin1', windowsHide: true });
+        const cp = Number((out.match(/(\d{3,5})/) || [])[1]);
+        const iconv = require('iconv-lite');
+        const enc = 'cp' + cp;
+        if (cp && cp !== 65001 && iconv.encodingExists(enc)) {
+            const util = require('util');
+            const writer = (stream) => (...a) => {
+                try { stream.write(iconv.encode(util.format(...a) + String.fromCharCode(10), enc)); }
+                catch (e) { /* 콘솔이 닫힘 */ }
+            };
+            console.log = console.info = writer(process.stdout);
+            console.warn = console.error = writer(process.stderr);
+        }
+    } catch (e) { /* 콘솔 없음 — 기본 동작 */ }
+}
 const http = require('http');
 const path = require('path');
 const fs = require('fs');
@@ -730,15 +752,28 @@ async function openCog(file) {
     levels.sort((a, b) => b.width - a.width);
     for (const lv of levels) lv.mask = masks.get(lv.width) || null;
 
+    // **DEM 판정**: 1밴드 + 8비트가 아닌 표본(Int16·Float32 등)이면 높이값으로 본다.
+    // (8비트 1밴드는 흑백 영상일 수 있어 영상으로 둔다. 실측한 DEM들은 Int16/Float32 + nodata였다)
+    const fmt = base.getSampleFormat ? base.getSampleFormat() : 1;
+    let bits = 8;
+    try { bits = (await base.getFileDirectory()).BitsPerSample; bits = Array.isArray(bits) ? bits[0] : (bits || 8); } catch (e) { bits = 8; }
+    const typed = (await base.readRasters({ window: [0, 0, 1, 1] }))[0];
+    const isDem = bands === 1 && !(typed instanceof Uint8Array);
+    let nodata = null;
+    try { const nd = (await base.getFileDirectory()).GDAL_NODATA; if (nd != null) nodata = parseFloat(nd); } catch (e) { /* 없음 */ }
+
     return {
         tiff, levels, bbox, epsg, toLonLat,
         samples: bands,
         hasMask: masks.size > 0,
+        isDem, nodata,
         tiled: base.getTileWidth() < width,     // 내부 타일이 있으면 폭보다 작다
         info: {
             kind: 'imagery', schema: 'cog', format: 'tif',
             bounds: [west, south, east, north], minL, maxL,
+            kind: isDem ? 'terrain' : 'imagery',
             epsg, overviews: levels.length - 1, width, height, bands, mask: masks.size > 0,
+            isDem, nodata, format: isDem ? 'bil' : 'png',
             tiled: base.getTileWidth() < width
         }
     };
@@ -848,6 +883,79 @@ async function renderCogTile(src, L, idx, idy) {
     return any ? encodePng(256, 256, 6, rgba) : null;
 }
 
+/**
+ * COG(DEM)에서 XDWorld 지형 타일 한 장을 만든다 — **gzip 65x65 float32 LE**(행 0 = 북쪽).
+ * sdb 지형과 같은 형식이라 `/__xddem__/` 라우트와 demBox 가 그대로 받는다.
+ * nodata(-32767·-9999 등)는 0(해면)으로 눌러 지형이 꺼지지 않게 한다.
+ */
+async function renderCogDemTile(src, L, idx, idy) {
+    const cog = src.cog;
+    const span = 36 / Math.pow(2, L);
+    const tWest = -180 + idx * span, tSouth = -90 + idy * span;
+    const tEast = tWest + span, tNorth = tSouth + span;
+    const [bw, bs, be, bn] = cog.info.bounds;
+    if (tEast <= bw || tWest >= be || tNorth <= bs || tSouth >= bn) return null;
+
+    const N = DEM_N;                                  // 65
+    const [bx0, by0, bx1, by1] = cog.bbox;
+    // 제어격자(9x9)로 소스 좌표를 잡는다(65x65라 영상보다 성글어도 충분하다)
+    const G = 8;
+    const gx = new Float64Array((G + 1) * (G + 1)), gy = new Float64Array((G + 1) * (G + 1));
+    let sMinX = Infinity, sMinY = Infinity, sMaxX = -Infinity, sMaxY = -Infinity;
+    for (let j = 0; j <= G; j++) {
+        const lat = tNorth - (tNorth - tSouth) * (j / G);
+        for (let i = 0; i <= G; i++) {
+            const lon = tWest + (tEast - tWest) * (i / G);
+            let p; try { p = cog.toLonLat.inverse([lon, lat]); } catch (e) { p = [NaN, NaN]; }
+            gx[j * (G + 1) + i] = p[0]; gy[j * (G + 1) + i] = p[1];
+            if (Number.isFinite(p[0])) { if (p[0] < sMinX) sMinX = p[0]; if (p[0] > sMaxX) sMaxX = p[0]; }
+            if (Number.isFinite(p[1])) { if (p[1] < sMinY) sMinY = p[1]; if (p[1] > sMaxY) sMaxY = p[1]; }
+        }
+    }
+    if (!Number.isFinite(sMinX)) return null;
+
+    const need = (sMaxX - sMinX) / N;
+    let pick = cog.levels[0];
+    for (const lv of cog.levels) {
+        if ((bx1 - bx0) / lv.width <= need) pick = lv;
+        else break;
+    }
+    const resX = (bx1 - bx0) / pick.width, resY = (by1 - by0) / pick.height;
+    const px0 = Math.max(0, Math.floor((sMinX - bx0) / resX) - 1);
+    const px1 = Math.min(pick.width, Math.ceil((sMaxX - bx0) / resX) + 1);
+    const py0 = Math.max(0, Math.floor((by1 - sMaxY) / resY) - 1);
+    const py1 = Math.min(pick.height, Math.ceil((by1 - sMinY) / resY) + 1);
+    if (px1 <= px0 || py1 <= py0) return null;
+    let band;
+    try { band = (await pick.image.readRasters({ window: [px0, py0, px1, py1] }))[0]; }
+    catch (e) { return null; }
+    const rw = px1 - px0, rh = py1 - py0;
+    const nd = cog.nodata;
+    const bad = (v) => !Number.isFinite(v) || v <= -30000 || (nd !== null && Math.abs(v - nd) < 1e-6);
+
+    const grid = new Float32Array(N * N);
+    let any = false;
+    for (let gyi = 0; gyi < N; gyi++) {
+        const fj = gyi / (N - 1) * G, j0 = Math.min(G - 1, Math.floor(fj)), tj = fj - j0;
+        for (let gxi = 0; gxi < N; gxi++) {
+            const fi = gxi / (N - 1) * G, i0 = Math.min(G - 1, Math.floor(fi)), ti = fi - i0;
+            const a = j0 * (G + 1) + i0, b = a + 1, c = a + (G + 1), d = c + 1;
+            const sx = (gx[a] * (1 - ti) + gx[b] * ti) * (1 - tj) + (gx[c] * (1 - ti) + gx[d] * ti) * tj;
+            const sy = (gy[a] * (1 - ti) + gy[b] * ti) * (1 - tj) + (gy[c] * (1 - ti) + gy[d] * ti) * tj;
+            if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
+            const ix = Math.round((sx - bx0) / resX - 0.5) - px0;
+            const iy = Math.round((by1 - sy) / resY - 0.5) - py0;
+            if (ix < 0 || iy < 0 || ix >= rw || iy >= rh) continue;
+            const v = band[iy * rw + ix];
+            if (bad(v)) continue;                 // nodata는 0(해면) 그대로 둔다
+            grid[gyi * N + gxi] = v;
+            any = true;
+        }
+    }
+    if (!any) return null;
+    return zlib.gzipSync(Buffer.from(grid.buffer));
+}
+
 // ============ COG 변환 (설치된 GDAL 빌려 쓰기) ============
 //
 // 오버뷰·내부타일이 없는 tif는 줌아웃 한 장에 수 초가 걸린다(실측 3,652ms). 그래서 드롭할 때
@@ -909,16 +1017,25 @@ ipcMain.handle('convert-to-cog', async (event, file) => {
     if (fs.existsSync(out)) return { path: out, reused: true };
 
     // 알파가 있으면 RGB + 내부 마스크로 나눠 넣는다(JPEG는 4밴드를 못 받는다)
-    let bands = 3;
+    let bands = 3, isDem = false;
     try {
         const { fromFile } = require('geotiff');
         const t = await fromFile(file);
-        bands = (await t.getImage(0)).getSamplesPerPixel();
-    } catch (e) { /* 모르면 3밴드로 */ }
+        const img = await t.getImage(0);
+        bands = img.getSamplesPerPixel();
+        const one = (await img.readRasters({ window: [0, 0, 1, 1] }))[0];
+        isDem = bands === 1 && !(one instanceof Uint8Array);
+    } catch (e) { /* 모르면 3밴드 영상으로 */ }
+    // **DEM은 JPEG로 누르면 안 된다** — 손실 압축에 8비트라 고도가 망가진다.
+    // 무손실 DEFLATE + PREDICTOR=2(차분)로 간다(사용자 지시 2026-10-14).
     const args = ['-of', 'COG'];
-    if (bands >= 4) args.push('-b', '1', '-b', '2', '-b', '3', '-mask', '4');
-    args.push('-co', 'COMPRESS=JPEG', '-co', 'QUALITY=85', '-co', 'BLOCKSIZE=256',
-        '-co', 'OVERVIEW_RESAMPLING=AVERAGE', '-co', 'BIGTIFF=IF_SAFER', file, out);
+    if (isDem) {
+        args.push('-co', 'COMPRESS=DEFLATE', '-co', 'PREDICTOR=2', '-co', 'RESAMPLING=BILINEAR');
+    } else {
+        if (bands >= 4) args.push('-b', '1', '-b', '2', '-b', '3', '-mask', '4');
+        args.push('-co', 'COMPRESS=JPEG', '-co', 'QUALITY=85');
+    }
+    args.push('-co', 'BLOCKSIZE=256', '-co', 'OVERVIEW_RESAMPLING=AVERAGE', '-co', 'BIGTIFF=IF_SAFER', file, out);
 
     return await new Promise((resolve) => {
         const t0 = Date.now();
@@ -1528,6 +1645,14 @@ function ensureLocalFileServer() {
             if (urlPath.startsWith('/__xddem__/')) {
                 const m = urlPath.match(/^\/__xddem__\/(\d+)\/(\d+)\/(\d+)\/\d+_(\d+)\.bil$/);
                 const src = m && imageSources.get(Number(m[1]));
+                if (src && src.kind === 'cog') {            // GeoTIFF DEM — 요청 단위로 bil 생성
+                    const L = Number(m[2]), idy = Number(m[3]), idx = Number(m[4]);
+                    return Promise.resolve(renderCogDemTile(src, L, idx, idy)).then((buf) => {
+                        if (!buf) { res.writeHead(404); return res.end('No tile'); }
+                        res.writeHead(200, { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/octet-stream' });
+                        res.end(buf);
+                    }).catch((e) => { res.writeHead(500); res.end(e.message); });
+                }
                 if (!src || !src.db) {
                     if (process.env.XDREQ_DEBUG) console.log(`[srv] 404 xddem (unmatched) ${urlPath}`);
                     res.writeHead(404);

@@ -4534,7 +4534,7 @@
          * COG가 아닌 tif를 만났을 때 뜨는 확인창. 변환을 고르면 진행률을 보여 주고
          * 끝나면 만들어진 `_cog.tif` 경로를 돌려준다. 그냥 열기를 고르면 null.
          */
-        function askConvertToCog(filePath, reason) {
+        function askConvertToCog(filePath, reason, isDem) {
             return new Promise((resolve) => {
                 const back = document.createElement('div');
                 back.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:99998;display:flex;align-items:center;justify-content:center';
@@ -4543,7 +4543,8 @@
                     'font-size:13px;line-height:1.7;min-width:380px;max-width:560px;box-shadow:0 6px 24px rgba(0,0,0,.5)';
                 const name = filePath.split('/').pop();
                 box.innerHTML = `<b>COG가 아닙니다</b><br><span style="color:#bbb">${name}</span><br>${reason}<br>` +
-                    `<span style="color:#bbb">COG로 바꾸면 원본 옆에 <code>_cog.tif</code>로 저장하고 바로 엽니다(JPEG 85%).</span><br><br>`;
+                    `<span style="color:#bbb">COG로 바꾸면 원본 옆에 <code>_cog.tif</code>로 저장하고 바로 엽니다` +
+                    `(${isDem ? 'DEM이라 무손실 DEFLATE' : 'JPEG 85%'}).</span><br><br>`;
                 const bar = document.createElement('div');
                 bar.style.cssText = 'height:6px;background:#444;border-radius:3px;overflow:hidden;display:none;margin-bottom:10px';
                 const fill = document.createElement('div');
@@ -4595,16 +4596,16 @@
                 return;
             }
             const name = filePath.split('/').pop().replace(/\.tiff?$/i, '');
-            const { bounds, minL, maxL, epsg, overviews, width, height, tiled } = src.info;
+            const { bounds, minL, maxL, epsg, overviews, width, height, tiled, isDem } = src.info;
             // (COG가 아니면 아래에서 변환을 묻고, 변환하면 새 파일로 다시 들어온다)
             const [west, south, east, north] = bounds;
-            console.log(`GeoTIFF 등록: ${name} (${width}x${height}, EPSG:${epsg}, 오버뷰 ${overviews}단, ` +
-                        `내부타일 ${tiled ? '있음' : '없음'}, level ${minL}~${maxL})\n${src.url}`);
+            console.log(`GeoTIFF 등록: ${name} (${isDem ? 'DEM' : '영상'}, ${width}x${height}, EPSG:${epsg}, ` +
+                        `오버뷰 ${overviews}단, 내부타일 ${tiled ? '있음' : '없음'}, level ${minL}~${maxL})\n${src.url}`);
             if (!tiled || overviews === 0) {
                 // 오버뷰가 없으면 줌아웃 한 장에 수 초가 걸린다 → 변환을 권한다
                 const why = !tiled && overviews === 0 ? '내부 타일과 오버뷰가 없어 줌아웃이 많이 느립니다.'
                     : !tiled ? '내부 타일이 없어 부분 읽기가 느립니다.' : '오버뷰가 없어 줌아웃이 느립니다.';
-                const choice = await askConvertToCog(filePath, why);
+                const choice = await askConvertToCog(filePath, why, isDem);
                 if (choice === 'cancel') { window.electronAPI.unregisterImageSource(src.id); return; }
                 if (choice) {
                     window.electronAPI.unregisterImageSource(src.id);
@@ -4612,11 +4613,18 @@
                 }
                 console.warn(`${name}: COG가 아니라 줌아웃이 느립니다.`);
             }
+            // **1밴드 Int16/Float32면 DEM이다** → 영상이 아니라 지형(demBox)으로 올린다.
+            // sdb 지형과 같은 길이라 DEM 배율·메시 업샘플·고도 색상(QGIS의 1밴드 유사색상에 해당)·
+            // 지형 음영이 그대로 따라온다.
             loadMetaLayer(filePath, {
                 pathOverride: src.url,
                 sourceLabel: filePath,
+                demSourceId: isDem ? src.id : undefined,
                 meta: {
-                    name: name, path: src.url, type: 'ETLT_PNG_IMAGE', file: 'png', iconKind: 'imagery',
+                    name: name, path: src.url,
+                    type: isDem ? 'ETLT_BASE_DEM' : 'ETLT_PNG_IMAGE',
+                    file: isDem ? 'bil' : 'png',
+                    iconKind: isDem ? 'dem' : 'imagery',
                     level: { min: minL, max: maxL },
                     area: { min: { lon: west, lat: south, alt: 0 }, max: { lon: east, lat: north, alt: 0 } }
                 }
