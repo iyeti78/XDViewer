@@ -57,7 +57,10 @@
       "defaultArch": "x64",
       "category": "Utility",
       "icon": "build/icons/icon.png"
-    }
+    },
+    "asarUnpack": [
+      "vendor/basis/**"
+    ]
   },
   "dependencies": {
     "electron-updater": "^6.7.3",

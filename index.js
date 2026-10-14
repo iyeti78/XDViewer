@@ -411,6 +411,64 @@ function findXdTileFile(src, L, idx, idy, ext) {
     return null;
 }
 
+// ============ KTX2(Basis ETC1S) 타일 -> png ============
+//
+// terra-gen 프로파일 7이 내는 브이월드 영상이 이 형식이다(`layer.meta`의 `type: ETLT_KTX2_IMAGE`).
+// 엔진 영상 타일은 png로만 요청하므로(`XDEMapCreateLayerEX`로 확장자를 넘겨도 png를 부른다 — 실측)
+// jpg·dds와 같이 **요청이 올 때마다 png로 바꿔** 준다.
+//
+// 트랜스코더는 Basis Universal 공식 wasm(three.js 배포본에서 가져와 `vendor/basis/`에 둠, Apache-2.0).
+// 엔진 워커에도 ktx2 디코더가 있지만 그건 워커 안에서만 쓰이고 메인에서는 부를 수 없다.
+let basisModule = null;      // 초기화는 처음 요청 때 한 번
+let basisInit = null;
+function ensureBasis() {
+    if (basisModule) return Promise.resolve(basisModule);
+    if (basisInit) return basisInit;
+    const dir = path.join(__dirname, 'vendor', 'basis');
+    basisInit = require(path.join(dir, 'basis_transcoder.js'))({
+        locateFile: (f) => path.join(dir, f)
+    }).then((M) => {
+        M.initializeBasis();
+        basisModule = M;
+        console.log('[ktx2] Basis 트랜스코더 준비됨');
+        return M;
+    }).catch((e) => {
+        console.warn('[ktx2] 트랜스코더 초기화 실패:', e.message);
+        basisInit = null;
+        throw e;
+    });
+    return basisInit;
+}
+
+/** ktx2 바이트 -> png 버퍼(Promise). 못 읽으면 null */
+async function transcodeKtx2Buffer(buf) {
+    let M;
+    try { M = await ensureBasis(); } catch (e) { return null; }
+    const BASIS_RGBA32 = 13;          // cTFRGBA32
+    let f = null;
+    try {
+        f = new M.KTX2File(new Uint8Array(buf));
+        if (!f.isValid() || !f.startTranscoding()) return null;
+        const w = f.getWidth(), h = f.getHeight();
+        if (!w || !h) return null;
+        const size = f.getImageTranscodedSizeInBytes(0, 0, 0, BASIS_RGBA32);
+        const dst = new Uint8Array(size);
+        if (!f.transcodeImage(dst, 0, 0, 0, BASIS_RGBA32, 0, -1, -1)) return null;
+        // 알파가 없는 텍스처는 0으로 와서 전부 투명해진다 — 그때는 불투명으로 채운다
+        if (!f.getHasAlpha()) { for (let i = 3; i < dst.length; i += 4) dst[i] = 255; }
+        return encodePng(w, h, 6, Buffer.from(dst.buffer, dst.byteOffset, dst.byteLength));
+    } catch (e) {
+        return null;
+    } finally {
+        try { if (f) { f.close(); f.delete(); } } catch (e) { /* 무시 */ }
+    }
+}
+
+async function transcodeKtx2Tile(file) {
+    if (!file || !fs.existsSync(file)) return null;
+    return transcodeKtx2Buffer(fs.readFileSync(file));
+}
+
 /** 요청된 XDWorld 타일(L, idx, idy) 하나를 png 버퍼로 만든다. 데이터 없으면 null. 커버리지는 Promise 반환 */
 function produceXdTile(src, L, idx, idy) {
     if (src.kind === 'demcolor') return renderDemColorTile(src, L, idx, idy);   // DEM → 연속 그라데이션(+힐셰이드) png
@@ -423,12 +481,14 @@ function produceXdTile(src, L, idx, idy) {
         const fmt = blobFormat(blob);
         if (fmt === 'jpg') return transcodeJpgBuffer(blob);
         if (fmt === 'dds') return transcodeDdsBuffer(blob);
+        if (fmt === 'ktx2') return transcodeKtx2Buffer(blob);
         return blob;
     }
-    if (src.kind === 'xdjpg' || src.kind === 'xddds') {
-        const ext = src.kind === 'xddds' ? 'dds' : (src.ext || 'jpg');
+    if (src.kind === 'xdjpg' || src.kind === 'xddds' || src.kind === 'xdktx2') {
+        const ext = src.kind === 'xddds' ? 'dds' : src.kind === 'xdktx2' ? 'ktx2' : (src.ext || 'jpg');
         const file = findXdTileFile(src, L, idx, idy, ext);
         if (!file) return null;
+        if (src.kind === 'xdktx2') return transcodeKtx2Tile(file);     // Promise
         return src.kind === 'xddds' ? transcodeDdsTile(file) : transcodeJpgTile(file);
     }
     // cesium: EPSG:3857 피라미드에서 재샘플링
@@ -458,6 +518,7 @@ function blobFormat(buf) {
     if ((buf[0] === 0x49 && buf[1] === 0x49) || (buf[0] === 0x4D && buf[1] === 0x4D)) return 'tiff';
     if (buf[0] === 0x1F && buf[1] === 0x8B) return 'gzip';
     if (buf[0] === 0x44 && buf[1] === 0x44 && buf[2] === 0x53 && buf[3] === 0x20) return 'dds';
+    if (buf[0] === 0xAB && buf[1] === 0x4B && buf[2] === 0x54 && buf[3] === 0x58) return 'ktx2';
     return 'unknown';
 }
 
@@ -2259,6 +2320,7 @@ ipcMain.handle('get-local-file-url', async (event, filePath) => {
  * 타일은 요청이 올 때마다 생성되므로 사전 변환이 없다.
  *   kind 'xdjpg'  : XDWorld 배치의 jpg 타일 -> png 변환
  *   kind 'xddds'  : XDWorld 배치의 dds 타일 -> png 변환(DXT1/3/5·무압축)
+ *   kind 'xdktx2' : XDWorld 배치의 ktx2 타일 -> png 변환(Basis ETC1S)
  *   kind 'cog'    : GeoTIFF(COG) 한 장 -> 요청 단위로 잘라 png (proj4로 재투영)
  *   kind 'cesium' : EPSG:3857 피라미드 -> EPSG:4326 재투영
  */

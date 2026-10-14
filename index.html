@@ -4404,7 +4404,7 @@
             const lvDir = `${dirPath}/${minL}`;
             for (const idy of api.listDir(lvDir)) {
                 if (!api.isDirectory(`${lvDir}/${idy}`)) continue;
-                const f = api.listDir(`${lvDir}/${idy}`).find(n => /\.(png|jpe?g|dds)$/i.test(n));
+                const f = api.listDir(`${lvDir}/${idy}`).find(n => /\.(png|jpe?g|dds|ktx2)$/i.test(n));
                 if (f) return f.split('.').pop().toLowerCase();
             }
             return null;
@@ -6939,9 +6939,10 @@
                         // 여기 두는 이유: 폴더 드롭(loadXdworldFolder)·layer.meta 드롭/더블클릭·
                         // 레이어 패널 입력창이 모두 이 함수를 지나기 때문이다(예전엔 폴더 드롭에만 있었다).
                         if (!opts.pathOverride && !/^https?:\/\//i.test(layerPath)
-                            && (layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE')) {
+                            && (layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE' || layerType === 'ETLT_KTX2_IMAGE')) {
                             const tileExt = detectXdTileExt(layerPath, jsonData['level']['min']);
                             const conv = tileExt === 'dds' ? 'xddds'
+                                : tileExt === 'ktx2' ? 'xdktx2'
                                 : (tileExt === 'jpg' || tileExt === 'jpeg') ? 'xdjpg' : null;
                             if (conv) {
                                 const conv_src = await window.electronAPI.registerImageSource({ kind: conv, srcDir: layerPath, ext: tileExt });
@@ -6962,7 +6963,7 @@
                         let layer = null;
                         let layerList = new Module.JSLayerList(false);
                         let type = null;
-                        if (layerType == "ETLT_PNG_IMAGE" || layerType == "ETLT_BASE_IMAGE") {
+                        if (layerType == "ETLT_PNG_IMAGE" || layerType == "ETLT_BASE_IMAGE" || layerType == "ETLT_KTX2_IMAGE") {
                             // 엔진에 영상 타일 타입은 TILE_LAYER_TYPE_IMAGE 하나뿐이다.
                             // ETLT_BASE_IMAGE(jpg + png 알파마스크)도 동일하게 처리한다.
                             type = Module.TILE_LAYER_TYPE_IMAGE;
