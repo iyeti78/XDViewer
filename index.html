@@ -4737,6 +4737,108 @@
             });
         }
 
+        // ============ 영상 타일 인덱스 격자 (콘솔 전용) ============
+        //
+        // F12 콘솔에서 `XDV.tileIndex()` — 지금 보이는 범위에 XDWorld 영상 타일 격자를 그리고
+        // 칸마다 `레벨 / IDX / IDY`를 적는다. 레벨을 주면 그 레벨로(`XDV.tileIndex(12)`),
+        // 안 주면 화면 폭이 타일 5칸쯤 되는 레벨을 고른다. 끄기는 `XDV.tileIndexOff()`.
+        // 격자는 선·글자 모두 지형에 입혀 그린다(setRenderToTexture) — 비탈에서도 어긋나지 않는다.
+        const TILE_INDEX_LAYER = '__tileindex__';
+
+        function tileIndexOff() {
+            const ll = new Module.JSLayerList(true);
+            for (const n of [TILE_INDEX_LAYER + '_line', TILE_INDEX_LAYER + '_text']) {
+                try { ll.delLayerAtName(n); } catch (e) { /* 없으면 그만 */ }
+            }
+            Module.XDRenderData();
+        }
+
+        /** 화면에 보이는 경위도 범위. 네 귀퉁이를 찍어 보고, 하늘이 걸리면 카메라 고도로 추정한다. */
+        function visibleLonLatBounds() {
+            const m = Module.getMap(), w = window.innerWidth, h = window.innerHeight;
+            let W = 180, S = 90, E = -180, N = -90, hit = 0;
+            for (const [x, y] of [[4, 4], [w - 4, 4], [4, h - 4], [w - 4, h - 4], [w >> 1, h >> 1]]) {
+                let r = null;
+                try { r = m.screenToMapPointEX(new Module.JSVector2D(x, y)); } catch (e) { r = null; }
+                if (!r || !Number.isFinite(r.longitude) || !Number.isFinite(r.latitude)) continue;
+                hit++;
+                W = Math.min(W, r.longitude); E = Math.max(E, r.longitude);
+                S = Math.min(S, r.latitude); N = Math.max(N, r.latitude);
+            }
+            if (hit < 2) {
+                const c = Module.getViewCamera().getLocation();
+                const d = Math.max(0.0005, c.altitude / 111000 * 0.6);
+                return [c.longitude - d, c.latitude - d, c.longitude + d, c.latitude + d];
+            }
+            return [W, S, E, N];
+        }
+
+        /** 타일 인덱스 격자 표시. level 생략 시 화면 크기에 맞춰 고른다. maxTiles 넘으면 그리지 않는다. */
+        function tileIndexOn(level, maxTiles) {
+            tileIndexOff();
+            const [W, S, E, N] = visibleLonLatBounds();
+            if (level == null) {
+                const span = Math.max(E - W, 1e-6);
+                level = Math.max(0, Math.min(19, Math.round(Math.log2(36 / (span / 5)))));
+            }
+            const t = 36 / Math.pow(2, level);
+            const x0 = Math.floor((W + 180) / 360 * 10 * Math.pow(2, level));
+            const x1 = Math.floor((E + 180) / 360 * 10 * Math.pow(2, level));
+            const y0 = Math.floor((S + 90) / 180 * 5 * Math.pow(2, level));
+            const y1 = Math.floor((N + 90) / 180 * 5 * Math.pow(2, level));
+            const n = (x1 - x0 + 1) * (y1 - y0 + 1);
+            const cap = maxTiles || 400;
+            if (n > cap) {
+                console.warn(`타일이 ${n}칸입니다(상한 ${cap}). 레벨을 낮추거나 더 확대하세요.`);
+                return { level, tiles: n, drawn: false };
+            }
+            const ll = new Module.JSLayerList(true);
+            const lineLayer = ll.createLayer(TILE_INDEX_LAYER + '_line', Module.ELT_3DLINE);
+            const textLayer = ll.createLayer(TILE_INDEX_LAYER + '_text', Module.ELT_3DPOINT);
+            for (const L of [lineLayer, textLayer]) {
+                try { L.setMinDistance(0); L.setMaxDistance(VECTOR_MAX_DISTANCE); } catch (e) { /* 구버전 */ }
+            }
+            const style = new Module.JSPolyLineStyle();
+            try {
+                style.setColor(new Module.JSColor(255, 255, 220, 0));
+                style.setWidth(2.0);
+            } catch (e) { /* 스타일 API 차이 */ }
+
+            for (let ix = x0; ix <= x1; ix++) {
+                for (let iy = y0; iy <= y1; iy++) {
+                    const w0 = -180 + ix * t, s0 = -90 + iy * t, e0 = w0 + t, n0 = s0 + t;
+                    try {
+                        const line = Module.createLineString(`${TILE_INDEX_LAYER}_${ix}_${iy}`);
+                        // 정점은 평평한 배열, Collection 에는 **파트별 정점 개수**를 넣는다
+                        // (createLineObjects 와 같은 방식 — 배열을 넣으면 선이 안 그려진다)
+                        const ring = new Module.JSVec3Array();
+                        const corners = [[w0, s0], [e0, s0], [e0, n0], [w0, n0], [w0, s0]];
+                        for (const [lo, la] of corners) ring.push(new Module.JSVector3D(lo, la, 0));
+                        const parts = new Module.Collection();
+                        parts.add(corners.length);
+                        line.setStyle(style);
+                        line.setPartCoordinates(ring, parts);
+                        drapeObject(line);
+                        lineLayer.addObject(line, 0);
+                    } catch (e) { /* 한 칸 실패는 넘어간다 */ }
+                    try {
+                        const p = Module.createPoint(`${TILE_INDEX_LAYER}_t_${ix}_${iy}`);
+                        p.setPosition(new Module.JSVector3D(w0 + t / 2, s0 + t / 2, 0));
+                        p.setText(`${level} / ${ix} / ${iy}`);
+                        p.setFontStyle('맑은 고딕', 13, 'bold',
+                            new Module.JSColor(255, 255, 255, 255), new Module.JSColor(230, 0, 0, 0));
+                        try { p.setVisibleRange(true, 0.0, VECTOR_MAX_DISTANCE); } catch (e) { /* 구버전 */ }
+                        textLayer.addObject(p, 0);
+                    } catch (e) { /* 글자 실패도 넘어간다 */ }
+                }
+            }
+            Module.XDRenderData();
+            console.log(`타일 인덱스: 레벨 ${level}, ${n}칸 (타일 폭 ${t.toFixed(6)}°), IDX ${x0}~${x1} / IDY ${y0}~${y1}`);
+            return { level, tiles: n, x: [x0, x1], y: [y0, y1], tileDeg: t, drawn: true };
+        }
+
+        window.XDV = Object.assign(window.XDV || {}, { tileIndex: tileIndexOn, tileIndexOff: tileIndexOff });
+
         // 드롭된 폴더 처리: layer.meta / tileset.json / 영상 타일 피라미드
         function processDroppedFolder(dirPath) {
             dirPath = dirPath.replace(/\\/g, '/');
