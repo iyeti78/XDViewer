@@ -249,9 +249,6 @@
                         <div class="settings-label">배경지도</div>
                         <select id="basemapSelect" class="settings-select">
                             <option value="0">위성 영상 (기본)</option>
-                            <option value="14">OSM 벡터 (실시간 렌더)</option>
-                            <option value="12">OSM 래스터 (Bright)</option>
-                            <option value="13">OSM 래스터 (EGIS 3D)</option>
                             <option value="10">OpenStreetMap (엔진 내장)</option>
                             <option value="1">Google (일반)</option>
                             <option value="2">Google (지형)</option>
@@ -269,15 +266,6 @@
                             <input type="checkbox" id="vectorLabels" checked />
                             <span>라벨 (지명·POI·도로명)</span>
                         </label>
-                        <!-- 벡터 배경지도일 때만 보이는 스타일 선택 -->
-                        <div id="vectorStyleRow" style="display:none; flex-direction:column; gap:4px; margin-top:8px;">
-                            <div class="settings-label">벡터 스타일</div>
-                            <select id="vectorStyleSelect" class="settings-select"></select>
-                            <label class="settings-checkbox-label" title="지형 음영(hillshade). 벡터 타일에는 지형이 없어 DEM을 함께 받아 음영을 곱한다. 데이터는 13레벨까지 있다">
-                                <input type="checkbox" id="vectorHillshade" checked />
-                                <span>지형 음영</span>
-                            </label>
-                        </div>
                         <div class="settings-label">이미지 품질</div>
                         <select id="basemapQuality" class="settings-select">
                             <option value="low">낮음</option>
@@ -5252,7 +5240,12 @@
                     let saved = '0';
                     try { saved = localStorage.getItem('xdv.basemap') || '0'; } catch (e) { /* 저장소 없음 */ }
                     const sel = document.getElementById('basemapSelect');
-                    if (sel && [...sel.options].some(o => o.value === saved)) sel.value = saved;
+                    // 목록에서 빠진 값(예전 OSM 벡터·래스터)을 저장해 둔 설치본은 위성으로 되돌린다
+                    if (!sel || ![...sel.options].some(o => o.value === saved)) {
+                        saved = '0';
+                        try { localStorage.setItem('xdv.basemap', '0'); } catch (e) { /* 저장소 없음 */ }
+                    }
+                    if (sel) sel.value = saved;
                     if (saved !== '0') {
                         applyBasemap(saved);
                     } else {
