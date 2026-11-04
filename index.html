@@ -223,7 +223,7 @@
                         <select id="baseTerrainSelect" class="settings-select" title="배경으로 깔리는 기본 지형(DEM). 바꾸면 앱이 다시 로딩됩니다"></select>
                         <!-- 지형 표현 조절: 메시 업샘플 · 타일 LOD 비율 · 수직 과장 -->
                         <label class="settings-checkbox-label" style="margin-top:10px; gap:6px;" title="DEM 최대 레벨 위 3레벨을 3차 보간으로 촘촘히 만들어 삼각형 면이 안 보이게. 끄면 원 해상도 격자 그대로(비교용)">
-                            <input type="checkbox" id="demSmoothToggle" checked>
+                            <input type="checkbox" id="demSmoothToggle">
                             <span>DEM 메시 부드럽게 (3차 보간 업샘플)</span>
                         </label>
                         <div style="display:flex; align-items:center; gap:6px; margin-top:10px;" title="타일 LOD 비율(엔진 setTerrLODRatio). 올리면 같은 거리에서 한두 레벨 더 상세한 타일을 가져와 메시·영상이 촘촘해짐. 타일 요청 수가 늘어 느려질 수 있음">
@@ -249,16 +249,8 @@
                         <div class="settings-label">배경지도</div>
                         <select id="basemapSelect" class="settings-select">
                             <option value="0">위성 영상 (기본)</option>
-                            <option value="10">OpenStreetMap (엔진 내장)</option>
-                            <option value="1">Google (일반)</option>
-                            <option value="2">Google (지형)</option>
-                            <option value="3">Google (벡터 하이브리드)</option>
-                            <option value="4">Google (위성 하이브리드)</option>
-                            <option value="5">Google (위성)</option>
-                            <option value="6">ArcMap (일반)</option>
-                            <option value="7">ArcMap (지형)</option>
-                            <option value="8">ArcMap (벡터 하이브리드)</option>
-                            <option value="9">ArcMap (위성)</option>
+                            <option value="14">OSM 벡터 (실시간 렌더)</option>
+                            <option value="12">OSM 래스터 (Bright)</option>
                         </select>
                     </div>
                     <div class="settings-section">
@@ -266,6 +258,15 @@
                             <input type="checkbox" id="vectorLabels" checked />
                             <span>라벨 (지명·POI·도로명)</span>
                         </label>
+                        <!-- 벡터 배경지도일 때만 보이는 스타일 선택 -->
+                        <div id="vectorStyleRow" style="display:none; flex-direction:column; gap:4px; margin-top:8px;">
+                            <div class="settings-label">벡터 스타일</div>
+                            <select id="vectorStyleSelect" class="settings-select"></select>
+                            <label class="settings-checkbox-label" title="지형 음영(hillshade). 벡터 타일에는 지형이 없어 DEM을 함께 받아 음영을 곱한다. 데이터는 13레벨까지 있다">
+                                <input type="checkbox" id="vectorHillshade" checked />
+                                <span>지형 음영</span>
+                            </label>
+                        </div>
                         <div class="settings-label">이미지 품질</div>
                         <select id="basemapQuality" class="settings-select">
                             <option value="low">낮음</option>
@@ -1958,6 +1959,34 @@
                 try { Module.XDEPlanetRefresh(); } catch (e) { /* 무시 */ }
             }
 
+            /** 벡터타일이 실제로 오는지 한 장으로 확인한다(중계는 실패를 그대로 상태코드로 돌려준다). */
+            function probePbf() {
+                const url = location.origin + '/__xdpbf__/data/v3/7/109/50.pbf';
+                return fetch(url, { cache: 'no-store' })
+                    .then((r) => r.ok && r.headers.get('content-type') !== 'application/json')
+                    .catch(() => false);
+            }
+
+            /** OSM 벡터 배경지도 적용(프로브를 통과한 뒤에만 부른다). */
+            function applyVectorBasemap() {
+                const vsel = document.getElementById('vectorStyleSelect');
+                const vrow = document.getElementById('vectorStyleRow');
+                // **위성 영상을 먼저 끈다.** 켜진 채 `Module.WMTS()`를 만들면 엔진이
+                // `memory access out of bounds`로 트랩하고 화면이 검게 남는다(실측).
+                try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
+                window.VectorBasemap.enable(vsel && vsel.value ? vsel.value : undefined).then((tpl) => {
+                    currentWmts = Module.WMTS();
+                    currentWmts.provider = wmtsOption(tpl, 19);   // z19/20은 가상 오버줌
+                    currentWmts.quality = 'middle';
+                    currentWmts.zeroLevel = 3;
+                    currentWmts.refresh();
+                    Module.XDEPlanetRefresh();
+                    if (vrow) vrow.style.display = 'flex';
+                    const lcb = document.getElementById('vectorLabels');
+                    setLabelsOn(!lcb || lcb.checked, vsel && vsel.value);
+                }).catch((e) => console.error('벡터 배경지도 준비 실패:', e.message));
+            }
+
             function applyBasemap(type) {
                 const t = parseInt(type);
                 // 기존 베이스맵 제거
@@ -1970,22 +1999,20 @@
                 // OSM 벡터: 서비스워커가 pbf를 받아 워커에서 그려 준 타일을 WMTS로 입힌다
                 if (t === 14) {
                     if (!window.VectorBasemap) { console.error('벡터 배경지도 스크립트를 불러오지 못했습니다'); return; }
-                    const vsel = document.getElementById('vectorStyleSelect');
-                    const vrow = document.getElementById('vectorStyleRow');
-                    // **위성 영상을 먼저 끈다.** 켜진 채 `Module.WMTS()`를 만들면 엔진이
-                    // `memory access out of bounds`로 트랩하고 화면이 검게 남는다(실측).
-                    try { Module.getTerrain().setImageServerEnable(false); } catch (e) { /* 구버전 엔진 */ }
-                    window.VectorBasemap.enable(vsel && vsel.value ? vsel.value : undefined).then((tpl) => {
-                        currentWmts = Module.WMTS();
-                        currentWmts.provider = wmtsOption(tpl, 19);   // z19/20은 가상 오버줌
-                        currentWmts.quality = 'middle';
-                        currentWmts.zeroLevel = 3;
-                        currentWmts.refresh();
-                        Module.XDEPlanetRefresh();
-                        if (vrow) vrow.style.display = 'flex';
-                        const lcb = document.getElementById('vectorLabels');
-                        setLabelsOn(!lcb || lcb.checked, vsel && vsel.value);
-                    }).catch((e) => console.error('벡터 배경지도 준비 실패:', e.message));
+                    // **벡터타일 서버가 죽어 있으면 지구본이 흰 화면으로 남는다**(렌더 워커가 빈 타일을 그린다).
+                    // 한 장 떠 보고 안 되면 래스터로 내려간다 — 그쪽은 공개 OSM 폴백이 있어 항상 뭔가 나온다.
+                    probePbf().then((ok) => {
+                        if (ok) return applyVectorBasemap();
+                        console.warn('[basemap] 벡터타일 서버가 응답하지 않아 OSM 래스터로 전환합니다');
+                        const bsel = document.getElementById('basemapSelect');
+                        if (bsel) bsel.value = '12';
+                        try { localStorage.setItem('xdv.basemap', '12'); } catch (e) { /* 저장소 없음 */ }
+                        applyBasemap(12);
+                    });
+                    return;
+                }
+                if (t === 14.1) {   // 위 분기에서만 부르는 실제 적용(프로브 통과)
+                    applyVectorBasemap();
                     return;
                 }
                 // 벡터 전용 설정(스타일·음영)은 감추고, 라벨은 배경에 맞는 테마로 유지한다
@@ -5447,6 +5474,7 @@
 
                     const id = feature.id || `GEOJSON_LINE_${i}`;
                     const line = Module.createLineString(id);
+                    const alt = resolveAltitude(altitude, geometry);
 
                     const vertexList = new Module.JSVec3Array();
                     const partList = new Module.Collection();
@@ -5454,7 +5482,7 @@
                     if (geometry.type === "LineString") {
                         partList.addItem(geometry.coordinates.length);
                         geometry.coordinates.forEach(coord => {
-                            const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(altitude, x, y);
+                            const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(alt, x, y);
                             vertexList.push(new Module.JSVector3D(x, y, z + 1.5));
                         });
                     }
@@ -5462,7 +5490,7 @@
                         for (const part of geometry.coordinates) {
                             partList.add(part.length);
                             for (const coord of part) {
-                                const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(altitude, x, y);
+                                const x = coord[0], y = coord[1], z = coord[2] ?? vertexAltitude(alt, x, y);
                                 vertexList.push(new Module.JSVector3D(x, y, z + 1.5));
                             }
                         }
@@ -5477,7 +5505,7 @@
                     // JSColor는 ARGB 순서: (Alpha, Red, Green, Blue)
                     style.setColor(new Module.JSColor(alpha, rgb[0], rgb[1], rgb[2]));
                     line.setStyle(style);
-                    if (altitude === DRAPE) drapeObject(line);      // 선도 지형 위에 그대로
+                    if (alt === DRAPE) drapeObject(line);      // 선도 지형 위에 그대로
 
                     line.setPartCoordinates(vertexList, partList);
                     layer.addObject(line, 0);
@@ -5497,6 +5525,14 @@
         // 고도를 계산해 띄우는 것보다 낫다 — 비탈·능선을 그대로 타고, 지형 일부라 거리 컷오프도 없다
         // (실측: 9km 상공에서도 그대로 보인다). 면·선에만 있고 점에는 없다.
         const DRAPE = 'terrain';
+        // **지형에 바로 그리기를 끈 모드.** 해발 0m 로 두면 산지에서 땅속에 묻혀 아무것도 안 보인다
+        // (실측: 설악산에서 면이 통째로 사라진다) → 피처마다 그 자리 지형 높이 위로 띄운다.
+        // 평면이라 비탈을 타지는 않지만, 원본 높이를 건드리지 않는 비교용으로 쓴다.
+        const FLOAT = 'ongrid';
+        /** 레이어의 높이 모드를 피처 단위 실제 높이로 푼다. */
+        function resolveAltitude(altitude, geometry) {
+            return altitude === FLOAT ? featureAltitude('terrain', geometry) : altitude;
+        }
         function drapeObject(obj) {
             try { if (typeof obj.setRenderToTexture === 'function') obj.setRenderToTexture(true); }
             catch (e) { /* 구버전 엔진 */ }
@@ -5523,7 +5559,7 @@
                     if (!geometry || !geometry.coordinates) continue;
 
                     const id = feature.id || `GEOJSON_POLY_${i}`;
-                    const alt = altitude;        // 'terrain'이면 꼭짓점마다 createSinglePolygon이 푼다
+                    const alt = resolveAltitude(altitude, geometry);   // DRAPE 면 그대로, FLOAT 면 그 자리 지형 높이로
 
                     if (geometry.type === "Polygon") {
                         createSinglePolygon(id, geometry.coordinates, color, alt, layer, strokeColor, fillTransparency, strokeTransparency);
@@ -6108,6 +6144,11 @@
         // altitude: 숫자(해발 m) 또는 'terrain'(피처마다 그 자리 지형 높이 + 2m).
         // GeoJSON 드롭은 종전대로 0, 셰이프파일은 'terrain' 으로 부른다.
         function loadGeojsonLayerFromData(fileName, type, data, skipSqlImport = false, sourcePath = '', altitude = 0.0) {
+                // **선·면은 기본으로 지형에 입혀 그린다**(사용자 지시 2026-10-26). 2D 데이터를 해발 0m 에
+                // 두면 산지에서 통째로 묻혀 "안 그려진다"가 된다(실측: 설악산). 레이어 속성의
+                // '지형에 바로 그리기' 체크를 끄면 그 자리 지형 높이 위로 띄운다.
+                // 점은 엔진에 해당 API 가 없어 숫자 높이를 그대로 쓴다.
+                if (altitude === 0.0 && type !== 'Point') altitude = DRAPE;
                 // SQLite에 GeoJSON 데이터 저장 (CSV에서 호출된 경우 skip)
                 if (!skipSqlImport && sqlReady && data.features) {
                     const sqlTable = importGeoJsonToSqlite(fileName, data.features);
@@ -6223,6 +6264,13 @@
 
                 // 원본 레이어 이름 저장 (레이어 제거용)
                 const originalLayerName = fileName;
+
+                // **지형에 바로 그리기는 레이어마다 켜고 끈다**(사용자 지시 2026-10-26).
+                // `DRAPE`면 엔진이 지형 텍스처에 직접 그려(`setRenderToTexture`) 비탈을 그대로 타고
+                // 거리 컷오프도 없다. 끄면 숫자 높이(해발 0m)로 띄워 그린다 — 산지에서는 묻힐 수 있다.
+                // 재생성 함수들이 이 값을 보므로 `altitude`(최초값) 대신 늘 이걸 쓴다.
+                let currentAltitude = altitude;
+                let drapeToggle = null;
 
                 // 레이어 이름
                 const label = document.createElement('span');
@@ -6415,7 +6463,7 @@
                         lineColorCode.textContent = e.target.value.toUpperCase();
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, altitude, newColor, currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, currentAltitude, newColor, currentLineWidth, currentLineTransparency);
                         });
 
                         updateIcon(1, newColor, currentLineTransparency);
@@ -6440,7 +6488,7 @@
                         currentLineWidth = parseFloat(e.target.value) || 3.0;
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, altitude, hexToRgba(lineColorPicker.value), currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, currentAltitude, hexToRgba(lineColorPicker.value), currentLineWidth, currentLineTransparency);
                         });
                     });
 
@@ -6460,7 +6508,7 @@
                         const currentColor = hexToRgba(lineColorPicker.value);
 
                         recreateLayer(Module.ELT_3DLINE, () => {
-                            createLineObjects(layer, data.features, altitude, currentColor, currentLineWidth, currentLineTransparency);
+                            createLineObjects(layer, data.features, currentAltitude, currentColor, currentLineWidth, currentLineTransparency);
                         });
 
                         updateIcon(1, currentColor, currentLineTransparency);
@@ -6497,7 +6545,7 @@
                         console.log('newFillColor:', newFillColor, 'currentStrokeColor:', currentStrokeColor);
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, altitude, newFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, currentAltitude, newFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, newFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6520,7 +6568,7 @@
                         const currentStrokeColor = strokeColorPicker ? hexToRgba(strokeColorPicker.value) : strokeColor;
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, altitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, currentAltitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6548,7 +6596,7 @@
                         console.log('currentFillColor:', currentFillColor, 'newStrokeColor:', newStrokeColor);
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, altitude, currentFillColor, newStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, currentAltitude, currentFillColor, newStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, newStrokeColor, currentStrokeTransparency);
@@ -6571,7 +6619,7 @@
                         const currentStrokeColor = strokeColorPicker ? hexToRgba(strokeColorPicker.value) : strokeColor;
 
                         recreateLayer(Module.ELT_POLYHEDRON, () => {
-                            createPolygonObjects(layer, data.features, altitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
+                            createPolygonObjects(layer, data.features, currentAltitude, currentFillColor, currentStrokeColor, currentFillTransparency, currentStrokeTransparency);
                         });
 
                         updateIcon(2, currentFillColor, currentFillTransparency, currentStrokeColor, currentStrokeTransparency);
@@ -6605,6 +6653,42 @@
                 propertiesHeader.appendChild(propertiesTitle);
                 propertiesHeader.appendChild(closePropertiesBtn);
                 propertiesContainer.appendChild(propertiesHeader);
+
+                /** 지형에 바로 그리기 토글 — 현재 색·두께·투명도를 유지한 채 다시 만든다 */
+                function rebuildWithCurrentStyle() {
+                    if (type === "LineString" || type === "MultiLineString") {
+                        recreateLayer(Module.ELT_3DLINE, () => {
+                            createLineObjects(layer, data.features, currentAltitude,
+                                hexToRgba(lineColorPicker.value), currentLineWidth, currentLineTransparency);
+                        });
+                    } else if (type === "Polygon" || type === "MultiPolygon") {
+                        recreateLayer(Module.ELT_POLYHEDRON, () => {
+                            createPolygonObjects(layer, data.features, currentAltitude,
+                                hexToRgba(fillColorPicker.value), hexToRgba(strokeColorPicker.value),
+                                currentFillTransparency, currentStrokeTransparency);
+                        });
+                    }
+                }
+                /** 속성 패널의 '지형에 바로 그리기' 행. 점에는 이 엔진 API 가 없어 만들지 않는다. */
+                function makeDrapeRow() {
+                    const row = document.createElement('div');
+                    row.className = 'property-row';
+                    const lab = document.createElement('span');
+                    lab.className = 'property-label';
+                    lab.textContent = '지형에 바로 그리기';
+                    drapeToggle = document.createElement('input');
+                    drapeToggle.type = 'checkbox';
+                    drapeToggle.checked = (currentAltitude === DRAPE);
+                    drapeToggle.title = '켜면 지형 텍스처에 직접 그려 비탈을 그대로 탄다(거리와 무관하게 보인다). '
+                        + '끄면 피처마다 그 자리 지형 높이 위로 띄워 평면으로 그린다';
+                    drapeToggle.addEventListener('change', () => {
+                        currentAltitude = drapeToggle.checked ? DRAPE : FLOAT;
+                        rebuildWithCurrentStyle();
+                    });
+                    row.appendChild(lab);
+                    row.appendChild(drapeToggle);
+                    return row;
+                }
 
                 // 타입별 속성 컨트롤 추가 (속성 패널용)
                 if (type === "Point") {
@@ -6677,6 +6761,8 @@
                         transparencyRow.appendChild(lineTransparencyInput);
                         propertiesContainer.appendChild(transparencyRow);
                     }
+
+                    propertiesContainer.appendChild(makeDrapeRow());
                 } else if (type === "Polygon" || type === "MultiPolygon") {
                     const fillRow = document.createElement('div');
                     fillRow.className = 'property-row';
@@ -6724,6 +6810,8 @@
                         strokeTransparencyRow.appendChild(strokeTransparencyInput);
                         propertiesContainer.appendChild(strokeTransparencyRow);
                     }
+
+                    propertiesContainer.appendChild(makeDrapeRow());
                 }
 
                 // 레이어 삭제 버튼 (모든 타입 공통)
@@ -6859,7 +6947,7 @@
                                 currentLineWidth = newLineWidth;
 
                                 recreateLayer(Module.ELT_3DLINE, () => {
-                                    createLineObjects(layer, data.features, altitude, newLineColor, currentLineWidth, currentLineTransparency);
+                                    createLineObjects(layer, data.features, currentAltitude, newLineColor, currentLineWidth, currentLineTransparency);
                                 });
                                 updateIcon(1, newLineColor, currentLineTransparency);
 
@@ -6886,7 +6974,7 @@
                                 currentStrokeTransparency = newStrokeOpacity;
 
                                 recreateLayer(Module.ELT_POLYHEDRON, () => {
-                                    createPolygonObjects(layer, data.features, altitude, newFillColor, newStrokeColor, newFillOpacity, newStrokeOpacity);
+                                    createPolygonObjects(layer, data.features, currentAltitude, newFillColor, newStrokeColor, newFillOpacity, newStrokeOpacity);
                                 });
                                 updateIcon(2, newFillColor, newFillOpacity, newStrokeColor, newStrokeOpacity);
 

@@ -970,6 +970,9 @@ function drawLayers(ctx, list, decoded, z, src) {
 // "bmp24" : 무압축 24비트 BMP (192KB). 양자화 없음. 문제가 의심되면 이걸로 바꿔 갈라볼 것
 //           (bmp24에서도 재현되면 팔레트 문제가 아니다).
 // "png"   : 예전 방식. 느리다(계측상 전체의 95%).
+// **bmp8 을 쓴다.** 한때 음영 켠 산지가 검게 나와 bmp24 로 갈라 봤지만(그러면 사라졌다),
+// 원인은 포맷이 아니라 **팔레트를 적는 방식**이었다 — encodeBMP8 아래 주석 참고. 고친 뒤
+// bmp8 로 같은 결과다(실측: 음영 켬 1,230 / 끔 1,222 픽셀, 남은 건 라벨 글자의 검정 테두리).
 const TILE_FORMAT = "bmp8";		// "bmp8" | "bmp24" | "png"
 export const TILE_MIME = (TILE_FORMAT === "png") ? "image/png" : "image/bmp";
 
@@ -1067,13 +1070,18 @@ function encodeBMP8(img) {
 			console.log("[pal] count=" + palCount + " " + top.join("  "));
 		}
 	}
-	// 실제로 쓴 색만 기록한다(biClrUsed). 팔레트 영역 자체는 256칸을 늘 잡아 두므로
-	// 픽셀 오프셋은 고정이고, 안 쓴 칸은 0으로 남는다.
-	dv.setUint32(46, palCount, true);		// biClrUsed
-	for (let i = 0; i < palCount; i++) {
-		u8[54 + i * 4 + 0] = palB[i];
-		u8[54 + i * 4 + 1] = palG[i];
-		u8[54 + i * 4 + 2] = palR[i];
+	// **팔레트는 256칸을 꽉 채우고 biClrUsed 는 0(= 2^bpp 전부)으로 쓴다(2026-10-22).**
+	// 전에는 `biClrUsed = palCount`(예: 45)만 적고 나머지 211칸을 0(검정)으로 남겼다. 파일 자체는
+	// 규격에 맞고 브라우저는 제대로 읽지만(전수 확인: 인덱스가 biClrUsed 를 넘는 타일 0개),
+	// **엔진의 자체 디코더에서는 음영 켠 산지가 검게 나왔다**(실측: 3,135픽셀 / 음영 끄면 0).
+	// 디코더마다 팔레트 길이를 biClrUsed 로 잡느냐 256으로 잡느냐가 갈리므로, 두 해석이 같은 결과를
+	// 내도록 만든다 — 안 쓰는 칸은 0번 색으로 메워 '검은 칸'을 아예 없앤다.
+	dv.setUint32(46, 0, true);				// biClrUsed = 0 → 디코더는 2^8 = 256칸으로 읽는다
+	for (let i = 0; i < 256; i++) {
+		let k = (i < palCount) ? i : 0;		// 남는 칸은 0번 색 복사(검정 칸을 남기지 않는다)
+		u8[54 + i * 4 + 0] = palB[k];
+		u8[54 + i * 4 + 1] = palG[k];
+		u8[54 + i * 4 + 2] = palR[k];
 		u8[54 + i * 4 + 3] = 0;
 	}
 	return buf;
@@ -1998,7 +2006,8 @@ let g_styleKey = "boot";						// applyStyle 이 갱신
 // **렌더러를 고치면 이 숫자를 올릴 것.** 캐시 키에 들어가서 옛 타일이 자동으로 버려진다 —
 // 안 올리면 사용자 브라우저에 옛 그림(디더 무늬·바다 위 회색 얼룩 등)이 계속 남는다.
 // 변경 이력은 vector-tile-sw.js 의 (이전) 주석 줄에 그대로 남겨 두었다.
-export const RENDER_VER = "r70";	// r70: 원격(192·외부) 접속의 벡터타일 소스를 map.egisos.com(openmaptiles)으로 전환 — 소스 데이터가 달라져 218 로 그린 옛 렌더 캐시와 섞이지 않게(2026-09-30)
+export const RENDER_VER = "r71";	// r71: BMP8 팔레트를 256칸·biClrUsed=0 으로 기록 — 음영 켠 산지의 검은 얼룩(2026-10-22)
+// (이전) RENDER_VER = "r70";	// r70: 원격(192·외부) 접속의 벡터타일 소스를 map.egisos.com(openmaptiles)으로 전환 — 소스 데이터가 달라져 218 로 그린 옛 렌더 캐시와 섞이지 않게(2026-09-30)
 // (이전) RENDER_VER = "r69";	// r69: 도로명 타일 렌더링 제거(엔진 라벨로 일원화) / r68: 렌더 결과 영속 캐시를 워커가 직접 사용 + 음영 z 임계 통일(6->7 주 경로)
 export function renderCacheKey(z, x, y) {
 	// 내용이 달라지는 축을 전부 넣는다 — 하나라도 빠지면 **다른 조건으로 구운 타일이 그대로 나온다**.

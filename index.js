@@ -835,10 +835,22 @@ async function openCog(file) {
     let nodata = null;
     try { const nd = (await base.getFileDirectory()).GDAL_NODATA; if (nd != null) nodata = parseFloat(nd); } catch (e) { /* 없음 */ }
 
+    // **알파 밴드는 따로 읽어야 한다.** 타일을 만들 때 쓰는 `readRGB` 는 이름 그대로 RGB 3밴드로
+    // 접어서 돌려주므로 **4번째 알파 밴드가 통째로 버려진다**(실측: RGBA tif 를 올리면 투명 영역이
+    // 불투명하게 찍혔다). GDAL 은 알파를 마지막 밴드에 두고 ExtraSamples 로 표시한다.
+    let alphaBand = null;
+    try {
+        const fd = await base.getFileDirectory();
+        const ex = fd.ExtraSamples;
+        const hasExtra = ex != null && (Array.isArray(ex) || ex.length !== undefined ? ex.length > 0 : true);
+        if (bands >= 4 && hasExtra) alphaBand = bands - 1;
+    } catch (e) { /* 태그 없음 */ }
+
     return {
         tiff, levels, bbox, epsg, toLonLat,
         samples: bands,
         hasMask: masks.size > 0,
+        alphaBand,
         isDem, nodata,
         tiled: base.getTileWidth() < width,     // 내부 타일이 있으면 폭보다 작다
         info: {
@@ -846,6 +858,7 @@ async function openCog(file) {
             bounds: [west, south, east, north], minL, maxL,
             kind: isDem ? 'terrain' : 'imagery',
             epsg, overviews: levels.length - 1, width, height, bands, mask: masks.size > 0,
+            alphaBand,
             isDem, nodata, format: isDem ? 'bil' : 'png',
             tiled: base.getTileWidth() < width
         }
@@ -915,6 +928,15 @@ async function renderCogTile(src, L, idx, idy) {
         try { maskBand = (await pick.mask.image.readRasters({ window: [px0, py0, px1, py1] }))[0]; }
         catch (e) { maskBand = null; }
     }
+    // 알파 밴드(위 openCog 주석 참고) — readRGB 가 버리므로 그 밴드만 따로 읽는다.
+    let alphaArr = null;
+    if (src.alphaBand != null) {
+        try {
+            alphaArr = (await pick.image.readRasters({
+                window: [px0, py0, px1, py1], samples: [src.alphaBand]
+            }))[0];
+        } catch (e) { alphaArr = null; }
+    }
     const rw = px1 - px0, rh = py1 - py0;
     const nb = raster.length;
     const sixteen = raster[0] instanceof Uint16Array || raster[0] instanceof Int16Array;
@@ -942,12 +964,14 @@ async function renderCogTile(src, L, idx, idy) {
             } else {
                 r = g = bl = raster[0][si] >> shift;
             }
+            // 알파 밴드가 있으면 그 값이 곧 알파다(8비트 0~255 그대로 — 반투명도 살린다).
+            if (alphaArr) al = alphaArr[si] >> shift;
             // GDAL 내부 마스크가 곧 알파다. **1비트로 저장돼 0/1로 읽히므로** 0/255로 펴 준다
             // (그대로 쓰면 알파 1 = 거의 투명한 타일이 된다, 실측).
             if (maskBand) al = maskBand[si] ? 255 : 0;
             if (al === 0) continue;
             // 알파도 마스크도 없으면 완전한 검정을 nodata로 본다(jpg 타일과 같은 규칙)
-            if (nb < 4 && !maskBand && r + g + bl <= JPEG_NODATA_MAX_SUM) continue;
+            if (nb < 4 && !alphaArr && !maskBand && r + g + bl <= JPEG_NODATA_MAX_SUM) continue;
             const o = (py * 256 + px) * 4;
             rgba[o] = r; rgba[o + 1] = g; rgba[o + 2] = bl; rgba[o + 3] = al;
             any = true;
@@ -1358,7 +1382,9 @@ function scaleDemTile(blob, scale) {
 // 엔진은 면 단위로 음영을 넣어 메시가 성기면 삼각형이 그대로 보이므로, ArcGIS처럼 원 해상도 위에서는 3차 보간으로 메시를 촘촘히 한다.
 // 그 위는 404 → 엔진이 마지막 레벨을 유지. 개발용 env XDV_DEM_UPSAMPLE로 바꿀 수 있다(0이면 끔).
 const DEM_UPSAMPLE_LEVELS = process.env.XDV_DEM_UPSAMPLE !== undefined ? Math.max(0, parseInt(process.env.XDV_DEM_UPSAMPLE, 10) || 0) : 3;
-let demUpsampleLevels = DEM_UPSAMPLE_LEVELS;   // 분석 패널 체크박스(set-dem-upsample)로 런타임 변경
+// **기본은 꺼 둔다**(사용자 지시 2026-10-22) — 설정 패널 'DEM 메시 부드럽게'를 켜면 3레벨로 올라간다.
+// 개발용 env `XDV_DEM_UPSAMPLE`을 준 경우에만 그 값으로 시작한다.
+let demUpsampleLevels = process.env.XDV_DEM_UPSAMPLE !== undefined ? DEM_UPSAMPLE_LEVELS : 0;
 
 function decodeDemGrid(blob) {
     try {
@@ -1579,8 +1605,94 @@ function sendFile(res, file) {
 
 // 엔진 파일을 CDN에서 받아 userData에 캐시하고 경로를 돌려준다(같은 출처로 주기 위해).
 const ENGINE_CDN = 'https://cdn.xdworld.kr';
-const OSM_TILE_BASE = 'https://map.xdcloud.kr/mbtiles/styles';
-const OSM_VECTOR_BASE = 'https://map.xdcloud.kr/mbtiles/data/openmaptiles';
+const OSM_TILE_BASE = 'https://map.egisos.com/mbtiles/styles';
+const OSM_VECTOR_BASE = 'https://map.egisos.com/mbtiles/data/openmaptiles';
+// 래스터는 **사내 서버가 죽어 있을 때 공개 OSM 으로 넘어간다**(실측 2026-10-22: `/mbtiles` 전 경로 500,
+// 운영 중인 map.egisos.com 앱 자체도 같은 주소를 쓰므로 서버 쪽 장애다). 한 번 실패하면 그 뒤로는
+// 공개 쪽을 먼저 쓰되, 10분마다 사내 서버를 다시 떠 본다 — 고쳐지면 저절로 돌아온다.
+// 벡터 배경지도 음영용 5m DEM 중계의 캐시. 16.9KB × 1,500 ≈ 25MB 상한.
+const HS_MAX_LEVEL = 13;            // 서버 실측: 그 위는 NG
+const HS_CACHE_MAX = 1500;
+const hsCache = new Map();          // "L/IDX/IDY" -> {status, buf}
+const hsInflight = new Map();
+const OSM_TILE_FALLBACK = 'https://tile.openstreetmap.org';
+// 벡터타일도 같은 이유로 폴백이 필요하다. **OpenFreeMap 은 OpenMapTiles 스키마에 키가 없어** 우리 렌더러·
+// 라벨 오버레이가 쓰는 레이어 이름이 그대로 맞는다(실측 2026-10-22: z7·10·14 모두 200, mvt).
+// 타일 경로에 날짜 버전이 들어가므로(`/planet/<버전>/{z}/{x}/{y}.pbf`) TileJSON 으로 한 번 받아 기억한다.
+const PBF_FALLBACK_TILEJSON = 'https://tiles.openfreemap.org/planet';
+let pbfFallbackTpl = null;
+let pbfFallbackAt = 0;
+
+async function pbfFallbackTemplate() {
+    // 날짜 버전이 바뀌므로 하루마다 다시 받는다
+    if (pbfFallbackTpl && Date.now() - pbfFallbackAt < 24 * 3600 * 1000) return pbfFallbackTpl;
+    const r = await net.fetch(PBF_FALLBACK_TILEJSON);
+    if (!r.ok) throw new Error(`TileJSON HTTP ${r.status}`);
+    const j = await r.json();
+    pbfFallbackTpl = (j.tiles || [])[0];
+    pbfFallbackAt = Date.now();
+    if (!pbfFallbackTpl) throw new Error('TileJSON 에 tiles 가 없음');
+    return pbfFallbackTpl;
+}
+
+/** 벡터타일 한 장. 사내 → (실패 시) OpenFreeMap. 래스터와 같은 10분 재시도. */
+async function fetchOsmVector(z, x, y) {
+    const useFallbackFirst = Date.now() < osmFallbackUntil;
+    const urls = [];
+    if (!useFallbackFirst) urls.push(`${OSM_VECTOR_BASE}/${z}/${x}/${y}.pbf`);
+    let last = null;
+    for (const url of urls) {
+        try {
+            const r = await net.fetch(url, { headers: { 'User-Agent': 'XDViewer' } });
+            if (r.ok) return { ok: true, status: 200, buf: Buffer.from(await r.arrayBuffer()) };
+            last = { ok: false, status: r.status, buf: Buffer.alloc(0) };
+        } catch (e) {
+            last = { ok: false, status: 502, buf: Buffer.from(String(e.message)) };
+        }
+    }
+    try {
+        const tpl = await pbfFallbackTemplate();
+        const url = tpl.replace('{z}', z).replace('{x}', x).replace('{y}', y);
+        const r = await net.fetch(url, { headers: { 'User-Agent': 'XDViewer' } });
+        if (r.ok) {
+            if (Date.now() >= osmFallbackUntil) {
+                osmFallbackUntil = Date.now() + OSM_FALLBACK_RETRY_MS;
+                console.log('[osm] 사내 벡터타일 서버가 응답하지 않아 OpenFreeMap 으로 대체합니다');
+            }
+            return { ok: true, status: 200, buf: Buffer.from(await r.arrayBuffer()) };
+        }
+        last = { ok: false, status: r.status, buf: Buffer.alloc(0) };
+    } catch (e) {
+        last = { ok: false, status: 502, buf: Buffer.from(String(e.message)) };
+    }
+    return last;
+}
+let osmFallbackUntil = 0;
+const OSM_FALLBACK_RETRY_MS = 10 * 60 * 1000;
+
+/** 래스터 타일 한 장. 사내 → (실패 시) 공개 OSM. */
+async function fetchOsmRaster(style, z, x, y) {
+    const tries = Date.now() < osmFallbackUntil
+        ? [`${OSM_TILE_FALLBACK}/${z}/${x}/${y}.png`]
+        : [`${OSM_TILE_BASE}/${style}/256/${z}/${x}/${y}.png`, `${OSM_TILE_FALLBACK}/${z}/${x}/${y}.png`];
+    let last = null;
+    for (const url of tries) {
+        try {
+            const r = await net.fetch(url, { headers: { 'User-Agent': 'XDViewer' } });
+            if (r.ok) {
+                if (url.startsWith(OSM_TILE_FALLBACK) && Date.now() >= osmFallbackUntil) {
+                    osmFallbackUntil = Date.now() + OSM_FALLBACK_RETRY_MS;
+                    console.log('[osm] 사내 타일 서버가 응답하지 않아 공개 OSM 타일로 대체합니다');
+                }
+                return { ok: true, status: 200, buf: Buffer.from(await r.arrayBuffer()) };
+            }
+            last = { ok: false, status: r.status, buf: Buffer.alloc(0) };
+        } catch (e) {
+            last = { ok: false, status: 502, buf: Buffer.from(String(e.message)) };
+        }
+    }
+    return last;
+}
 const engineInflight = new Map();
 async function engineFile(version, name) {
     const dir = path.join(app.getPath('userData'), 'engines', version);
@@ -1631,19 +1743,43 @@ function ensureLocalFileServer() {
                     res.writeHead(404);
                     return res.end('Bad dem path');
                 }
-                const target = `https://basemap.egiscloud.com/XDServer/requestLayerNode?Layer=dem_korea_2019_2020_5m`
-                    + `&Level=${hm[1]}&IDX=${hm[2]}&IDY=${hm[3]}&APIKey=E0FDA547-4949-3C18-ACCA-EC29D211B5FF`;
-                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
-                    const buf = Buffer.from(await r.arrayBuffer());
-                    res.writeHead(r.ok ? 200 : r.status, {
-                        'Access-Control-Allow-Origin': '*',
-                        'Cache-Control': 'public, max-age=604800',
-                        'Content-Type': 'application/octet-stream'
-                    });
-                    res.end(buf);
-                }).catch((e) => {
-                    res.writeHead(502);
-                    res.end(e.message);
+                const hsHead = {
+                    'Access-Control-Allow-Origin': '*',
+                    'Cache-Control': 'public, max-age=604800',
+                    'Content-Type': 'application/octet-stream'
+                };
+                // **레벨 상한 위는 서버에 묻지 않는다.** 5m DEM 은 L13 까지뿐이고 그 위는 2바이트 NG 다
+                // (기본 지형 프록시 `/__xdbase__` 와 같은 처리).
+                if (Number(hm[1]) > HS_MAX_LEVEL) {
+                    res.writeHead(200, hsHead);
+                    return res.end(BASE_NG);
+                }
+                // **응답을 캐시한다(NG 포함).** 음영은 타일마다 DEM 을 받고, 자료가 없는 곳(남한 밖)은
+                // `demSampler` 가 레벨을 거슬러 올라가며 여러 장을 더 부른다 — 같은 칸을 수십 번 묻는다.
+                // 캐시가 없으면 그 요청이 로컬 서버를 메워 **엔진의 지형 타일 요청이 밀리고**, 지형
+                // 메시가 늦게 채워져 산지가 검게 남는다(실측 2026-10-22: 음영 켬 3,190px / 끔 0px).
+                const hsKey = hm[1] + '/' + hm[2] + '/' + hm[3];
+                const hit = hsCache.get(hsKey);
+                if (hit) {
+                    hsCache.delete(hsKey); hsCache.set(hsKey, hit);     // LRU 갱신
+                    res.writeHead(hit.status, hsHead);
+                    return res.end(hit.buf);
+                }
+                let pend = hsInflight.get(hsKey);
+                if (!pend) {
+                    const target = `https://basemap.egiscloud.com/XDServer/requestLayerNode?Layer=dem_korea_2019_2020_5m`
+                        + `&Level=${hm[1]}&IDX=${hm[2]}&IDY=${hm[3]}&APIKey=E0FDA547-4949-3C18-ACCA-EC29D211B5FF`;
+                    pend = net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } })
+                        .then(async (r) => ({ status: r.ok ? 200 : r.status, buf: Buffer.from(await r.arrayBuffer()) }))
+                        .catch(() => ({ status: 200, buf: BASE_NG }));   // 실패도 '없음'으로 — 재시도 폭주를 막는다
+                    hsInflight.set(hsKey, pend);
+                }
+                pend.then((out) => {
+                    hsInflight.delete(hsKey);
+                    hsCache.set(hsKey, out);
+                    if (hsCache.size > HS_CACHE_MAX) hsCache.delete(hsCache.keys().next().value);
+                    res.writeHead(out.status, hsHead);
+                    res.end(out.buf);
                 });
                 return;
             }
@@ -1657,9 +1793,8 @@ function ensureLocalFileServer() {
                     res.writeHead(404);
                     return res.end('Bad pbf path');
                 }
-                const target = `${OSM_VECTOR_BASE}/${vm[1]}/${vm[2]}/${vm[3]}.pbf`;
-                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
-                    const buf = Buffer.from(await r.arrayBuffer());
+                fetchOsmVector(vm[1], vm[2], vm[3]).then(async (r) => {
+                    const buf = r.buf;
                     if (process.env.XDREQ_DEBUG) console.log(`[srv] pbf ${r.status} ${vm[1]}/${vm[2]}/${vm[3]} ${buf.length}B`);
                     res.writeHead(r.ok ? 200 : r.status, {
                         'Access-Control-Allow-Origin': '*',
@@ -1675,7 +1810,7 @@ function ensureLocalFileServer() {
             }
 
             // OSM 래스터 스타일 중계: /__xdosm__/<스타일>/<z>/<x>/<y>.png
-            // 타일 서버(map.xdcloud.kr)가 **Origin 헤더가 붙은 요청에 403**을 돌려준다(실측: Origin 없이는 200).
+            // 타일 서버(map.egisos.com)가 **Origin 헤더가 붙은 요청에 403**을 돌려준다(실측: Origin 없이는 200).
             // 브라우저의 crossOrigin 이미지 로딩은 항상 Origin을 붙이므로 화면에 안 붙는다 → 메인이 대신 받아 같은 출처로 준다.
             if (urlPath.startsWith('/__xdosm__/')) {
                 const om = urlPath.match(/^.__xdosm__.([A-Za-z0-9_-]+).(\d+).(\d+).(\d+)\.png$/);
@@ -1683,9 +1818,8 @@ function ensureLocalFileServer() {
                     res.writeHead(404);
                     return res.end('Bad osm path');
                 }
-                const target = `${OSM_TILE_BASE}/${om[1]}/256/${om[2]}/${om[3]}/${om[4]}.png`;
-                net.fetch(target, { headers: { 'User-Agent': 'XDViewer' } }).then(async (r) => {
-                    const buf = Buffer.from(await r.arrayBuffer());
+                fetchOsmRaster(om[1], om[2], om[3], om[4]).then(async (r) => {
+                    const buf = r.buf;
                     res.writeHead(r.ok ? 200 : r.status, {
                         'Access-Control-Allow-Origin': '*',
                         'Cache-Control': 'public, max-age=86400',
