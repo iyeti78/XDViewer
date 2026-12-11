@@ -473,9 +473,9 @@ async function transcodeKtx2Tile(file) {
 function produceXdTile(src, L, idx, idy) {
     if (src.kind === 'demcolor') return renderDemColorTile(src, L, idx, idy);   // DEM → 연속 그라데이션(+힐셰이드) png
     if (src.kind === 'cog') return renderCogTile(src, L, idx, idy);             // GeoTIFF 한 장에서 잘라 만든 png
-    if (src.kind === 'sqlite') {
+    if (src.kind === 'sqlite' || src.kind === 'pmtiles') {
         if (src.db.info.kind === 'coverage') return renderCoverageTile(src, L, idx, idy);   // Promise<png|null>
-        // gpkg/sdb: XDWorld 격자 그대로라 재투영 없음. png는 그대로, jpg는 png로 변환
+        // gpkg/sdb/pmtiles: XDWorld 격자 그대로라 재투영 없음. png는 그대로, jpg는 png로 변환
         const blob = src.db.getTile(L, idx, idy);
         if (!blob) return null;
         const fmt = blobFormat(blob);
@@ -684,6 +684,163 @@ function openTileDb(file) {
         };
     } catch (e) {
         try { db.close(); } catch (_) { /* 무시 */ }
+        throw e;
+    }
+}
+
+// ============ PMTiles (terra-gen) ============
+//
+// terra-gen 이 XDWorld 레이어 폴더를 파일 하나로 묶은 것. 규격은 PMTiles v3,
+// 대응은 `줌 z = 레벨 L + zoom_offset(4)`, `x = IDX`, `y = IDY`(VWorld 그대로, 뒤집지 않는다).
+// 타일 바이트는 폴더 파일과 같다. 다만 bil 은 **BIL2 로 양자화해** 담기므로 풀어서 되돌린다.
+// 인계 문서: d:/project/2026/terra-gen/docs/pmtiles-engine-handoff.md
+//
+// 엔진이 Range 로 직접 읽게 할 수도 있지만(문서의 본래 안), 여기서는 **로컬 서버가 이미 하던 일**
+// — 요청 단위로 타일 하나를 꺼내 주는 것 — 에 소스 종류 하나를 더하는 쪽이 짧다. sdb/gpkg 와 같은
+// `{ getTile, info }` 를 내므로 영상 레이어·demBox·배율·메시 합성 경로가 그대로 붙는다.
+
+/** 부호 없는 varint(LEB128) 하나. `[값, 다음 위치]` */
+function readVarint(buf, pos) {
+    let v = 0, shift = 0, b;
+    do {
+        b = buf[pos++];
+        v += (b & 0x7f) * Math.pow(2, shift);   // 32비트를 넘는 오프셋이 있어 시프트 대신 곱셈
+        shift += 7;
+    } while (b & 0x80);
+    return [v, pos];
+}
+
+/** 디렉터리(gunzip 한 것) → 항목 배열. varint 가 열 단위로 놓여 있다 */
+function parsePmDir(buf) {
+    let p = 0, n;
+    [n, p] = readVarint(buf, 0);
+    const es = new Array(n);
+    let last = 0;
+    for (let i = 0; i < n; i++) { let d; [d, p] = readVarint(buf, p); last += d; es[i] = { id: last, run: 0, length: 0, offset: 0 }; }
+    for (let i = 0; i < n; i++) { let v; [v, p] = readVarint(buf, p); es[i].run = v; }
+    for (let i = 0; i < n; i++) { let v; [v, p] = readVarint(buf, p); es[i].length = v; }
+    for (let i = 0; i < n; i++) {
+        let v; [v, p] = readVarint(buf, p);
+        es[i].offset = v === 0 ? (es[i - 1].offset + es[i - 1].length) : (v - 1);   // 0 = 앞 항목에 이어 붙음
+    }
+    return es;
+}
+
+/** PMTiles v3 힐베르트 타일 번호 */
+function pmTileId(z, x, y) {
+    let acc = (Math.pow(4, z) - 1) / 3;          // 그 앞 줌들의 타일 수
+    for (let a = z - 1; a >= 0; a--) {
+        const s = 1 << a;
+        const rx = (x & s) ? 1 : 0, ry = (y & s) ? 1 : 0;
+        acc += ((3 * rx) ^ ry) * Math.pow(4, a);
+        if (ry === 0) {                           // rotate
+            if (rx !== 0) { x = s - 1 - x; y = s - 1 - y; }
+            const t = x; x = y; y = t;
+        }
+    }
+    return acc;
+}
+
+/** id 이하에서 가장 큰 항목. 잎(run 0)이면 그대로 돌려주고 호출한 쪽이 잎을 읽는다 */
+function findPmEntry(es, id) {
+    let lo = 0, hi = es.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (es[m].id <= id) lo = m + 1; else hi = m; }
+    if (lo === 0) return null;
+    const e = es[lo - 1];
+    if (e.run === 0) return e;
+    return id < e.id + e.run ? e : null;
+}
+
+/** BIL2(8,458B) → bil(65×65 float32, 16,900B). 지그재그 차분을 누적해 min~max 로 편다 */
+function bil2ToBil(body) {
+    const min = body.readFloatLE(0), max = body.readFloatLE(4), span = max - min;
+    const out = Buffer.allocUnsafe(65 * 65 * 4);
+    let q = 0;
+    for (let i = 0; i < 65 * 65; i++) {
+        const z = body.readUInt16LE(8 + i * 2);
+        q += (z >>> 1) ^ -(z & 1);
+        out.writeFloatLE(min + q / 32767 * span, i * 4);
+    }
+    return out;
+}
+
+/**
+ * PMTiles 파일 하나를 연다. 반환은 openTileDb 와 같은 모양
+ * ({ getTile(L, idx, idy) -> Buffer|null, close(), info }).
+ * 지형(bil)은 폴더판과 같은 **gzip bil** 로 돌려준다(BIL2 는 풀어서 다시 gzip).
+ */
+function openPmTiles(file) {
+    const fd = fs.openSync(file, 'r');
+    const read = (off, len) => {
+        const b = Buffer.allocUnsafe(len);
+        const n = fs.readSync(fd, b, 0, len, off);
+        return n === len ? b : b.subarray(0, n);
+    };
+    try {
+        const h = read(0, 127);
+        if (h.length < 127 || h.toString('latin1', 0, 7) !== 'PMTiles') throw new Error('PMTiles 파일이 아닙니다 (매직 불일치)');
+        if (h[7] !== 3) throw new Error(`PMTiles v${h[7]} 는 지원하지 않습니다 (v3만)`);
+        if (h[97] !== 2) throw new Error(`internal_compression=${h[97]} 는 지원하지 않습니다 (gzip=2만)`);
+        if (h[98] !== 1) throw new Error(`tile_compression=${h[98]} 는 지원하지 않습니다 (none=1만)`);
+        const n64 = (o) => Number(h.readBigUInt64LE(o));
+        const rootOff = n64(8), rootLen = n64(16), metaOff = n64(24), metaLen = n64(32);
+        const leafOff = n64(40), tileOff = n64(56);
+        const minZoom = h[100], maxZoom = h[101];
+
+        let meta = {};
+        try { meta = JSON.parse(zlib.gunzipSync(read(metaOff, metaLen)).toString('utf8')); }
+        catch (e) { throw new Error(`메타데이터를 읽지 못했습니다: ${e.message}`); }
+
+        const zoomOffset = Number.isFinite(Number(meta.zoom_offset)) ? Number(meta.zoom_offset) : 4;
+        const root = parsePmDir(zlib.gunzipSync(read(rootOff, rootLen)));
+        const leaves = new Map();   // 잎 오프셋 → 항목 배열
+
+        const getTile = safeGetTile((L, idx, idy) => {
+            const z = L + zoomOffset;
+            if (z < minZoom || z > maxZoom) return null;
+            const id = pmTileId(z, idx, idy);
+            let dir = root;
+            for (let depth = 0; depth < 2; depth++) {   // 잎은 한 단계뿐이다(terra-gen)
+                const e = findPmEntry(dir, id);
+                if (!e) return null;
+                if (e.run !== 0) {
+                    const blob = read(tileOff + e.offset, e.length);
+                    if (blob.length !== e.length) return null;
+                    if (meta.file !== 'bil') return blob;
+                    // 지형: BIL2(풀면 8,458B)면 bil 로 되돌린다. 16,900B 면 폴더판과 같아 그대로 쓴다.
+                    const raw = zlib.gunzipSync(blob);
+                    if (raw.length === 65 * 65 * 4) return blob;
+                    if (raw.length === 8458) return zlib.gzipSync(bil2ToBil(raw));
+                    console.warn(`[pmtiles] 알 수 없는 지형 타일 크기 ${raw.length}B (${L}/${idx}/${idy})`);
+                    return null;
+                }
+                let leaf = leaves.get(e.offset);
+                if (!leaf) { leaf = parsePmDir(zlib.gunzipSync(read(leafOff + e.offset, e.length))); leaves.set(e.offset, leaf); }
+                dir = leaf;
+            }
+            return null;
+        });
+
+        const fmt = String(meta.file || '').toLowerCase();
+        const kind = fmt === 'bil' ? 'terrain' : 'imagery';
+        if (kind === 'imagery' && !['png', 'jpg', 'jpeg', 'ktx2'].includes(fmt)) {
+            throw new Error(`지원하지 않는 타일 형식입니다 (metadata.file=${meta.file || '?'}). bil·png·jpg·ktx2 만 지원합니다.`);
+        }
+        const a = meta.area || {};
+        const bounds = (a.min && a.max)
+            ? [Number(a.min.lon), Number(a.min.lat), Number(a.max.lon), Number(a.max.lat)]
+            : [-180, -90, 180, 90];
+        const lv = meta.level || {};
+        const minL = Number.isFinite(Number(lv.min)) ? Number(lv.min) : minZoom - zoomOffset;
+        const maxL = Number.isFinite(Number(lv.max)) ? Number(lv.max) : maxZoom - zoomOffset;
+
+        return {
+            getTile,
+            close: () => { try { fs.closeSync(fd); } catch (_) { /* 이미 닫힘 */ } },
+            info: { kind, schema: 'pmtiles', format: fmt, bounds, minL, maxL, tileSize: kind === 'terrain' ? null : 256, meta }
+        };
+    } catch (e) {
+        try { fs.closeSync(fd); } catch (_) { /* 무시 */ }
         throw e;
     }
 }
@@ -2500,10 +2657,10 @@ ipcMain.handle('register-image-source', async (event, opts) => {
         src.ramp = opts.ramp;                 // { min, max, colors: [[r,g,b]…], alpha }
         src.hillshade = Number(opts.hillshade) || 0;
         info = { kind: 'imagery', bounds: opts.bounds || dem.db.info.bounds, minL: opts.minL, maxL: opts.maxL };
-    } else if (opts.kind === 'sqlite') {
+    } else if (opts.kind === 'sqlite' || opts.kind === 'pmtiles') {
         // 열기 실패(지형/미지원 격자/스키마)는 예외 대신 error 문자열로 돌려 렌더러가 안내한다
         try {
-            src.db = openTileDb(path.normalize(opts.file));
+            src.db = (opts.kind === 'pmtiles' ? openPmTiles : openTileDb)(path.normalize(opts.file));
         } catch (e) {
             console.warn(`[register-image-source] ${opts.file}: ${e.message}`);
             return { error: e.message };

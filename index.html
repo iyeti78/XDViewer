@@ -193,7 +193,7 @@
                 <div class="panel-content">
                     <!-- 경로/URL로 레이어 추가 (드롭 대신 텍스트) -->
                     <div style="display:flex; gap:4px; padding:6px 8px;">
-                        <input type="text" id="tilesetUrlInput" placeholder="경로 또는 URL 붙여넣기 (tileset.json · layer.meta · .geojson · .gpkg · 폴더)"
+                        <input type="text" id="tilesetUrlInput" placeholder="경로 또는 URL 붙여넣기 (tileset.json · layer.meta · .geojson · .gpkg · .pmtiles · 폴더)"
                             style="flex:1; min-width:0; padding:4px 6px; font-size:12px; background:#2a2a2a; color:#eee; border:1px solid #444; border-radius:4px;" />
                         <button id="addUrlBtn" title="경로/URL로 레이어 추가"
                             style="padding:4px 8px; font-size:12px; cursor:pointer;">추가</button>
@@ -1922,9 +1922,35 @@
                 try { window.setLabelMode(imageryOverlayCount > 0 ? 'light' : labelBaseTheme); }
                 catch (e) { console.warn('라벨 테마 적용 실패:', e.message); }
             }
-            // 영상 레이어가 생기거나(+1) 없어질 때(-1) loadMetaLayer가 부른다
-            window.noteImageryLayer = function (delta) {
+            // 덮인 영상 레이어의 최대 레벨 목록. 배경 위성영상이 이보다 더 깊은 레벨로 내려가면
+            // 영상 레이어에는 그 레벨 타일이 없어 배경이 그대로 보인다(= 덮은 영상이 지워진 것처럼 된다).
+            // 엔진과 같게 배경 영상 레벨을 덮인 레이어의 max로 묶는다(여럿이면 가장 낮은 max).
+            const imageryOverlayMaxes = [];
+            let imageryBaseRange = null;     // 묶기 전 배경 범위(처음 묶을 때 한 번 기억)
+            function syncBaseImageLevel() {
+                let terrain; try { terrain = Module.getTerrain(); } catch (e) { return; }
+                if (!terrain || !terrain.setImageLevelRange) return;
+                if (!imageryBaseRange) {
+                    const r = terrain.imageLevelRange;
+                    imageryBaseRange = r ? { min: r.minLevel, max: r.maxLevel } : { min: -1, max: -1 };
+                }
+                const max = imageryOverlayMaxes.length ? Math.min(...imageryOverlayMaxes) : imageryBaseRange.max;
+                // setImageLevelRange만으로는 이미 올라온 타일이 그대로 남는다(실측) → 즉시 다시 받게 한다
+                try { terrain.setImageLevelRange(imageryBaseRange.min, max); Module.XDEPlanetRefresh(); }
+                catch (e) { console.warn('배경 영상 레벨 제한 실패:', e.message); }
+            }
+            // 영상 레이어가 생기거나(+1) 없어질 때(-1) loadMetaLayer가 부른다. maxLevel은 그 레이어의 level.max.
+            window.noteImageryLayer = function (delta, maxLevel) {
                 imageryOverlayCount = Math.max(0, imageryOverlayCount + delta);
+                const m = Number(maxLevel);     // layer.meta의 level.max가 문자열로 오는 경우가 있다
+                if (Number.isFinite(m) && m >= 0) {
+                    if (delta > 0) imageryOverlayMaxes.push(m);
+                    else {
+                        const i = imageryOverlayMaxes.indexOf(m);
+                        if (i >= 0) imageryOverlayMaxes.splice(i, 1);
+                    }
+                    syncBaseImageLevel();
+                }
                 syncLabelTheme();
             };
 
@@ -4025,7 +4051,7 @@
                 }else{
                     alert('LAS 파일을 읽는 중 오류가 발생했습니다.');
                 }
-
+                return;
             }
             if (/\.tiff?$/i.test(filePath)) {
                 loadCogLayer(filePath);
@@ -4188,7 +4214,45 @@
                 processLayerJson(filePath);
             } else if (/\.(gpkg|sdb|sqlite)$/i.test(filePath)) {
                 loadTileDbLayer(filePath);
+            } else if (/\.pmtiles$/i.test(filePath)) {
+                loadTileDbLayer(filePath, 'pmtiles');
+            } else {
+                routeBySniff(filePath);
             }
+        }
+
+        /**
+         * 확장자로 못 가린 파일을 **앞머리 바이트로** 가려 같은 로더로 보낸다(사용자 지시 2026-12-11).
+         * 드롭에서 확장자 허용 목록을 없앴으므로 여기까지 오는 파일이 생긴다 — 확장자가 없거나
+         * 엉뚱해도(`tiles.bin` 같은 PMTiles) 열리고, 정말 모르는 것만 안내한다.
+         */
+        function routeBySniff(filePath) {
+            const kind = window.electronAPI.sniffFile(filePath);
+            if (kind === 'pmtiles') return loadTileDbLayer(filePath, 'pmtiles');
+            if (kind === 'sqlite') return loadTileDbLayer(filePath);
+            if (kind === 'tiff') return loadCogLayer(filePath);
+            if (kind === 'json') {
+                // tileset.json · layer.meta · GeoJSON 은 모두 JSON 이라 안을 봐야 갈린다
+                let j = null;
+                try { j = window.electronAPI.readJsonFile(filePath); } catch (e) { /* 아래에서 안내 */ }
+                if (j && (j.root || j.asset)) {
+                    // 3D Tiles 임포트는 파일 이름이 tileset.json 일 때만 탄다(엔진이 자식 경로를 그 기준으로 푼다)
+                    alert('3D Tiles 타일셋으로 보이는데 파일 이름이 tileset.json 이 아닙니다.\n\n' + filePath +
+                        '\n\n같은 폴더의 tileset.json 을 올려 주세요.');
+                    return;
+                }
+                if (j && (j.type === 'FeatureCollection' || j.type === 'Feature' || Array.isArray(j.features))) return loadGeojsonLayer(filePath);
+                if (j && typeof j.type === 'string' && j.type.startsWith('ETLT_')) return loadMetaLayer(filePath);
+                alert('어떤 자료인지 알 수 없는 JSON 입니다.\n\n' + filePath);
+                return;
+            }
+            const label = { png: 'PNG', jpg: 'JPEG', webp: 'WebP', dds: 'DDS', gzip: 'gzip' }[kind];
+            if (label) {
+                alert(`${label} 파일 한 장은 좌표가 없어 지도에 올릴 수 없습니다.\n\n${filePath}\n\n` +
+                    '좌표가 든 GeoTIFF(.tif)나 타일 묶음(.pmtiles · .gpkg · .sdb), 타일 폴더를 올려 주세요.');
+                return;
+            }
+            alert('지원하지 않는 파일 형식입니다.\n\n' + filePath);
         }
         
         // ============ 로컬 영상 타일 로딩 ============
@@ -4504,15 +4568,15 @@
         // 격자가 XDWorld(4326, 10x5)라 재투영 없이 메인의 로컬 서버가 blob을 꺼내 응답한다.
         // blob이 png/jpg면 영상 레이어, gzip(bil)이면 지형(demBox)으로 올린다.
         // 3857 격자·TIFF 지형·미지원 포맷은 메인이 error 문자열로 돌려주므로 안내만 한다.
-        async function loadTileDbLayer(filePath) {
+        async function loadTileDbLayer(filePath, sourceKind) {
             filePath = filePath.replace(/\\/g, '/');
-            const src = await window.electronAPI.registerImageSource({ kind: 'sqlite', file: filePath });
+            const src = await window.electronAPI.registerImageSource({ kind: sourceKind || 'sqlite', file: filePath });
             if (src.error) {
-                alert(`타일 DB를 영상 레이어로 열 수 없습니다.\n\n${filePath}\n\n${src.error}`);
+                alert(`타일 묶음을 레이어로 열 수 없습니다.\n\n${filePath}\n\n${src.error}`);
                 return;
             }
 
-            const name = filePath.split('/').pop().replace(/\.(gpkg|sdb|sqlite)$/i, '');
+            const name = filePath.split('/').pop().replace(/\.(gpkg|sdb|sqlite|pmtiles)$/i, '');
             const { kind, schema, format, bounds, minL, maxL, tileSize } = src.info;
             const [west, south, east, north] = bounds;
             const isTerrain = kind === 'terrain';
@@ -4984,10 +5048,8 @@
             }
             if (window.electronAPI.isDirectory(p)) {
                 processDroppedFolder(p);
-            } else if (isValidFileType(p)) {
-                processFilePath(p);
             } else {
-                alert('지원하지 않는 파일 형식입니다.\n\n' + text + '\n\n허용: .geojson, .csv, .meta, .gpkg, .sdb, tileset.json, .glb/.gltf, .3ds');
+                processFilePath(p);   // 확장자로 못 가리면 내용으로 가린다(routeBySniff)
             }
         }
 
@@ -5045,20 +5107,6 @@
             }
         }, false);
 
-        // 파일 확장자 검증 함수
-        function isValidFileType(filePath) {
-            const validExtensions = ['.geojson', '.meta', '.las', '.tif', '.tiff', '.csv', '.glb', '.gltf', '.3ds', '.gpkg', '.sdb', '.sqlite', '.shp'];
-            const fileName = filePath.toLowerCase();
-
-            // tileset.json / layer.json 체크
-            if (fileName.endsWith('tileset.json') || fileName.endsWith('layer.json')) {
-                return true;
-            }
-
-            // 다른 허용 확장자 체크
-            return validExtensions.some(ext => fileName.endsWith(ext));
-        }
-
         // 파일 드롭 시 처리
         dropZone.addEventListener('drop', (e) => {
             e.preventDefault();
@@ -5071,7 +5119,6 @@
 
             if (files && files.length > 0) {
                 let validFileCount = 0;
-                let invalidFiles = [];
 
                 // Electron의 webUtils를 사용하여 파일 경로 가져오기
                 Array.from(files).forEach(file => {
@@ -5083,21 +5130,16 @@
                         if (window.electronAPI.isDirectory(filePath)) {
                             processDroppedFolder(filePath);
                             validFileCount++;
-                        } else if (isValidFileType(filePath)) {
+                        } else {
+                            // 확장자로 막지 않는다(사용자 지시 2026-12-11) — processFilePath 가 확장자로
+                            // 못 가리면 routeBySniff 가 파일 앞머리를 보고 가린다.
                             processFilePath(filePath);
                             validFileCount++;
-                        } else {
-                            invalidFiles.push(file.name);
                         }
                     }
                 });
 
-                // 유효하지 않은 파일이 있으면 알림
-                if (invalidFiles.length > 0) {
-                    alert('지원하지 않는 파일 형식입니다.\n허용된 파일: .geojson, .csv, .meta, .gpkg, .sdb, tileset.json\n\n잘못된 파일:\n' + invalidFiles.join('\n'));
-                }
-
-                console.log(`Valid files processed: ${validFileCount}, Invalid files: ${invalidFiles.length}`);
+                console.log(`Files processed: ${validFileCount}`);
             } else {
                 // 브라우저 주소창·텍스트에서 끌어온 URL/경로
                 const txt = e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain');
@@ -7290,7 +7332,7 @@
                                 layerItem.remove();
                                 mouseOverInterface(false);
                                 if ((layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE') && window.noteImageryLayer) {
-                                    window.noteImageryLayer(-1);
+                                    window.noteImageryLayer(-1, maxLv);
                                 }
                                 if (layerType == "ETLT_VECTOR_PIPE") {
                                     Module.XDESetPlanetTransparecny(0.0);
@@ -7299,7 +7341,7 @@
 
                             // 영상이 덮이면 라벨을 light로(위 syncLabelTheme 주석)
                             const isOverlayImagery = (layerType === 'ETLT_PNG_IMAGE' || layerType === 'ETLT_BASE_IMAGE');
-                            if (isOverlayImagery && window.noteImageryLayer) window.noteImageryLayer(1);
+                            if (isOverlayImagery && window.noteImageryLayer) window.noteImageryLayer(1, maxLv);
 
                             // 조립
                             layerItem.appendChild(checkbox);
