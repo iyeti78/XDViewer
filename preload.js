@@ -142,6 +142,31 @@ contextBridge.exposeInMainWorld('electronAPI', {
       return [];
     }
   },
+  // 파일 앞머리를 읽어 종류를 알아낸다. 드롭한 파일을 **확장자가 아니라 내용으로** 가리기 위한 것
+  // (사용자 지시 2026-12-11) — 확장자가 없거나 엉뚱해도 열리고, 모르는 형식은 그때 안내한다.
+  sniffFile: (p) => {
+    let fd = null;
+    try {
+      fd = fs.openSync(p, 'r');
+      const b = Buffer.alloc(16);
+      const n = fs.readSync(fd, b, 0, 16, 0);
+      if (n >= 7 && b.toString('latin1', 0, 7) === 'PMTiles') return 'pmtiles';
+      if (n >= 15 && b.toString('latin1', 0, 15) === 'SQLite format 3') return 'sqlite';
+      if (n >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4E && b[3] === 0x47) return 'png';
+      if (n >= 3 && b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF) return 'jpg';
+      if (n >= 4 && b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return 'webp';
+      if (n >= 2 && ((b[0] === 0x49 && b[1] === 0x49) || (b[0] === 0x4D && b[1] === 0x4D))) return 'tiff';
+      if (n >= 2 && b[0] === 0x1F && b[1] === 0x8B) return 'gzip';
+      if (n >= 4 && b.toString('latin1', 0, 4) === 'DDS ') return 'dds';
+      const head = b.toString('utf8', 0, n).replace(/^\uFEFF/, '').trimStart();
+      if (head.startsWith('{') || head.startsWith('[')) return 'json';
+      return 'unknown';
+    } catch (err) {
+      return 'unknown';
+    } finally {
+      if (fd !== null) { try { fs.closeSync(fd); } catch (e) { /* 무시 */ } }
+    }
+  },
   // 영상 소스 등록 -> 엔진에 넘길 로컬 HTTP layerPath (타일은 요청 시 생성)
   registerImageSource: (opts) => ipcRenderer.invoke('register-image-source', opts),
   unregisterImageSource: (id) => ipcRenderer.invoke('unregister-image-source', id),
