@@ -283,6 +283,15 @@
                             <option value="simple">심플</option>
                             <option value="texture">텍스처</option>
                         </select>
+                        <!-- 파사드 아틀라스(심플·텍스처)는 한국만 있어서 해외가 빈다. 이걸 켜면 모드와 상관없이
+                             전세계 OSM 압출 건물을 같이 올린다(압출 모드면 어차피 켜져 있다). -->
+                        <div class="settings-sub-row">
+                            <span class="settings-sub-label">전세계 OSM 건물</span>
+                            <label class="settings-toggle-label">
+                                <input type="checkbox" id="osmBuildingToggle">
+                                <span class="toggle-text" id="osmBuildingText">OFF</span>
+                            </label>
+                        </div>
                         <div class="settings-sub-options" id="buildingOptions">
                             <div class="settings-sub-row">
                                 <span class="settings-sub-label">심플모드</span>
@@ -1968,8 +1977,7 @@
                         window.clearPoi();
                         window.poi_map();
                         // 압출 건물은 오버레이가 만든다 — 라벨을 (다시) 켠 뒤 현재 건물 모드를 한 번 더 적용한다.
-                        const bsel = document.getElementById('buildingMode');
-                        if (bsel && bsel.value === 'extrude') setTimeout(() => { try { window.setBuildingVisible(true); } catch (e) { /* 무시 */ } }, 1200);
+                        setTimeout(() => { try { window.syncExtrudeBuildings && window.syncExtrudeBuildings(true); } catch (e) { /* 무시 */ } }, 1200);
                     } else {
                         window.clearPoi();
                     }
@@ -2331,6 +2339,40 @@
             const buildingOptions = document.getElementById('buildingOptions');
             const simpleModeToggle = document.getElementById('simpleModeToggle');
             const simpleModeText = document.getElementById('simpleModeText');
+            const osmBuildingToggle = document.getElementById('osmBuildingToggle');
+            const osmBuildingText = document.getElementById('osmBuildingText');
+            osmBuildingToggle.checked = localStorage.getItem('xdv.osmBuildings') === '1';
+            osmBuildingText.textContent = osmBuildingToggle.checked ? 'ON' : 'OFF';
+
+            // 파사드 아틀라스(bldg_atlas_v2)가 있는 범위. 이 안에서는 사진 건물 위에 흰 압출이 덮여
+            // 겹치므로(실측: 강남에서 사진 건물이 흰 박스로 가려짐) 압출을 뺀다.
+            const ATLAS_BBOX = { w: 124.0, e: 132.5, s: 32.5, n: 39.5 };
+
+            // 압출 건물(overlay.js)을 올릴지 — 압출 모드면 늘, 체크박스면 아틀라스가 없는 곳에서만
+            function wantExtrudeBuildings() {
+                if (buildingModeSel.value === 'extrude') return true;
+                if (!osmBuildingToggle.checked) return false;
+                if (buildingModeSel.value === 'simple' || buildingModeSel.value === 'texture') {
+                    try {
+                        const c = Module.getViewCamera().getLocation();
+                        if (c.longitude >= ATLAS_BBOX.w && c.longitude <= ATLAS_BBOX.e &&
+                            c.latitude >= ATLAS_BBOX.s && c.latitude <= ATLAS_BBOX.n) return false;
+                    } catch (e) { /* 카메라를 못 읽으면 켜 둔다 */ }
+                }
+                return true;
+            }
+            let extrudeShown = null;
+            function syncExtrudeBuildings(force) {
+                const want = wantExtrudeBuildings();
+                if (force) extrudeShown = null;      // 레이어를 새로 만든 뒤라 엔진 상태를 모른다
+                if (want === extrudeShown) return;
+                extrudeShown = want;
+                try { window.setBuildingVisible && window.setBuildingVisible(want); }
+                catch (e) { console.warn('압출 건물 전환 실패:', e.message); }
+            }
+            window.syncExtrudeBuildings = syncExtrudeBuildings;   // postRun·라벨 전환에서도 부른다
+            // 카메라가 아틀라스 범위를 드나들 때 따라오게 한다(상태가 바뀔 때만 엔진을 건드린다)
+            setInterval(syncExtrudeBuildings, 2000);
 
             // 건물 타일 레이어: basemap의 파사드 아틀라스(bldg_atlas_v2)가 VWorld facility_build보다 빠르다.
             // REAL3D_PACK(29) + ktx2 텍스처로 받아야 하며, 서버가 xnd를 gzip으로 보내므로
@@ -2388,7 +2430,7 @@
             function applyBuildingMode(mode) {
                 const useAtlas = (mode === 'simple' || mode === 'texture');
                 if (useAtlas) addBuildingLayer(); else removeBuildingLayer();
-                try { window.setBuildingVisible && window.setBuildingVisible(mode === 'extrude'); } catch (e) { console.warn('압출 건물 전환 실패:', e.message); }
+                syncExtrudeBuildings(true);
                 if (useAtlas) {
                     const simple = (mode === 'simple');
                     Module.getMap().setSimpleMode(simple);
@@ -2405,6 +2447,14 @@
                 Module.XDRenderData();
             }
             buildingModeSel.addEventListener('change', () => applyBuildingMode(buildingModeSel.value));
+
+            osmBuildingToggle.addEventListener('change', () => {
+                const on = osmBuildingToggle.checked;
+                osmBuildingText.textContent = on ? 'ON' : 'OFF';
+                localStorage.setItem('xdv.osmBuildings', on ? '1' : '0');
+                syncExtrudeBuildings();
+                Module.XDRenderData();
+            });
 
             simpleModeToggle.addEventListener('change', () => {
                 const on = simpleModeToggle.checked;
